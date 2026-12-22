@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "screen-studio-mvp"
+version = "0.1.0"
+description = "Clean-room Windows screen recording and auto-zoom editor MVP"
+requires-python = ">=3.11"
+
+[tool.setuptools]
+packages = ["screen_studio"]
+
+[project.scripts]
+screen-studio = "screen_studio.app:launch"

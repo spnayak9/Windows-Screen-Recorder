@@ -1,0 +1,19 @@
+{
+  "sbom_format": "provisional",
+  "product": "proprietary-windows-screen-studio",
+  "generated_at": "2026-12-22",
+  "status": "preliminary-not-legal-clearance",
+  "components": [
+    {"name": "Python", "version_policy": "3.11+ pinned patch", "role": "application runtime", "license": "PSF-2.0", "approval": "pending"},
+    {"name": "Qt for Python / PySide6", "version_policy": "pinned Qt 6 release", "role": "desktop UI", "license": "LGPLv3/GPLv3 or commercial Qt", "approval": "legal decision required"},
+    {"name": "pybind11", "version_policy": "pinned", "role": "C++/Python binding", "license": "BSD-3-Clause", "approval": "verify notices"},
+    {"name": "CMake", "version_policy": "build-tool pin", "role": "native build", "license": "BSD-3-Clause", "approval": "verify notices"},
+    {"name": "C++/WinRT", "version_policy": "Windows SDK pin", "role": "WinRT projections", "license": "MIT-style components; audit SDK", "approval": "pending"},
+    {"name": "FFmpeg", "version_policy": "independently built and hashed", "role": "export/decode", "license": "LGPL/GPL configuration-dependent", "approval": "configuration and counsel required"},
+    {"name": "faster-whisper", "version_policy": "optional pinned", "role": "local transcription", "license": "verify exact release and dependencies", "approval": "pending"},
+    {"name": "CTranslate2", "version_policy": "optional pinned", "role": "ASR runtime", "license": "MIT", "approval": "verify packaged transitive notices"},
+    {"name": "speech-model-assets", "version_policy": "model-specific", "role": "optional transcription weights", "license": "model-specific", "approval": "must be individually cleared"}
+  ],
+  "excluded": ["Recordly source", "Recordly assets", "Recordly project schema", "AGPL-derived code"],
+  "next_action": "Generate a final SBOM from the actual release artifact and obtain professional licensing review."
+}

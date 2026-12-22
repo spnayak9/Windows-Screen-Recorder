@@ -1,0 +1,91 @@
+{
+  "camera_regions": [
+    {
+      "easing": "smooth",
+      "end_us": 3700000,
+      "mode": "auto",
+      "scale": 1.8,
+      "start_us": 1500000,
+      "u": 0.32,
+      "v": 0.36
+    },
+    {
+      "easing": "smooth",
+      "end_us": 7300000,
+      "mode": "auto",
+      "scale": 1.8,
+      "start_us": 5100000,
+      "u": 0.7,
+      "v": 0.55
+    }
+  ],
+  "clips": [
+    {
+      "asset_id": "screen-1",
+      "rate": 1.0,
+      "source_in_us": 0,
+      "source_out_us": 12000000,
+      "timeline_in_us": 0,
+      "timeline_out_us": 12000000
+    }
+  ],
+  "cursor": [
+    {
+      "button": null,
+      "cursor_id": null,
+      "event": "move",
+      "time_us": 700000,
+      "u": 0.3,
+      "v": 0.35,
+      "visible": null
+    },
+    {
+      "button": 1,
+      "cursor_id": null,
+      "event": "click",
+      "time_us": 2200000,
+      "u": 0.32,
+      "v": 0.36,
+      "visible": null
+    },
+    {
+      "button": 1,
+      "cursor_id": null,
+      "event": "click",
+      "time_us": 5800000,
+      "u": 0.7,
+      "v": 0.55,
+      "visible": null
+    }
+  ],
+  "duration_us": 12000000,
+  "export": {
+    "audio_codec": "aac",
+    "container": "mp4",
+    "fps": 60,
+    "video_codec": "h264"
+  },
+  "format": "screenstudio-project",
+  "media": [
+    {
+      "id": "screen-1",
+      "kind": "screen",
+      "path": "synthetic://screen"
+    }
+  ],
+  "project_id": "13267e5b-15a5-4da4-9486-17fcf0381cc7",
+  "schema": 1,
+  "style": {
+    "background": {
+      "color": "#20242B",
+      "kind": "solid"
+    },
+    "canvas": {
+      "height": 1080,
+      "width": 1920
+    },
+    "corner_radius": 16,
+    "padding": 48,
+    "shadow": 0.25
+  }
+}
