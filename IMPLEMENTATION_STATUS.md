@@ -10,16 +10,22 @@
 - Synthetic capture fallback that writes a session manifest and cursor telemetry.
 - PySide6 editor UI with preview, project open/save, capture controls, timeline split/trim, auto-zoom, and export-plan actions, plus a Tkinter development fallback.
 - Headless `--demo` and `--export-plan` CLI commands.
-- 15 standard-library unit tests and a PowerShell check script.
+- 18 unit tests and a PowerShell check script.
 - C++20 native session/telemetry core with standalone CTest target.
+- Visual Studio x64 Debug and Release builds verified; `screen_studio\capture_engine.cp313-win_amd64.pyd` loads through `NativeCaptureAdapter`.
+- Native adapter round-trip and offscreen UI capture-cycle tests pass.
 
-## Environment-gated next step
+## Remaining native media work
 
-The project virtual environment now contains CMake, Ninja, pybind11, PySide6, and pytest. This current environment still has no MSVC/Clang C++ compiler or Windows SDK, so the C++ core and `capture_engine.pyd` cannot be compiled here. The next Windows development machine step is:
+The project virtual environment contains CMake, Ninja, pybind11, PySide6, and pytest, and the installed Visual Studio Build Tools provide MSVC plus the Windows 11 SDK. The build commands are now working:
 
 ```powershell
 & .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
-Actual WGC frame acquisition, Media Foundation encoding, WASAPI capture, and FFmpeg frame compositing remain native integration work after the Windows toolchain is available. The Python model does not pretend that synthetic artifacts are real screen recordings.
+The remaining production media work is actual WGC/D3D11 frame acquisition,
+Media Foundation or FFmpeg hardware encoding, WASAPI system/microphone tracks,
+and frame compositing. The current native engine is intentionally a tested
+session/telemetry backend; it does not pretend its JSON artifacts are real
+screen video. The Python model and UI are ready for those platform backends.

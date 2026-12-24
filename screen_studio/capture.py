@@ -134,8 +134,13 @@ class NativeCaptureAdapter:
 
 def create_engine() -> Any:
     try:
-        import capture_engine  # type: ignore
+        from . import capture_engine  # type: ignore
 
         return NativeCaptureAdapter(capture_engine)
     except ImportError:
-        return SyntheticCaptureEngine()
+        try:
+            import capture_engine  # type: ignore
+
+            return NativeCaptureAdapter(capture_engine)
+        except ImportError:
+            return SyntheticCaptureEngine()

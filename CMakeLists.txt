@@ -29,8 +29,27 @@ if(STUDIO_BUILD_PYTHON)
   if(NOT Python_EXECUTABLE AND EXISTS "${CMAKE_SOURCE_DIR}/.venv/Scripts/python.exe")
     set(Python_EXECUTABLE "${CMAKE_SOURCE_DIR}/.venv/Scripts/python.exe" CACHE FILEPATH "Python interpreter used for the extension")
   endif()
+  if(EXISTS "${Python_EXECUTABLE}")
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}" -c "import pathlib,sys,sysconfig; print(sysconfig.get_path('include')); print(pathlib.Path(sys.base_prefix) / 'libs' / ('python' + str(sys.version_info.major) + str(sys.version_info.minor) + '.lib'))"
+      RESULT_VARIABLE PYTHON_PATH_RESULT
+      OUTPUT_VARIABLE PYTHON_PATHS
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+    if(PYTHON_PATH_RESULT EQUAL 0)
+      string(REPLACE "\n" ";" PYTHON_PATH_LIST "${PYTHON_PATHS}")
+      list(LENGTH PYTHON_PATH_LIST PYTHON_PATH_COUNT)
+      if(PYTHON_PATH_COUNT GREATER 1)
+        list(GET PYTHON_PATH_LIST 0 Python_INCLUDE_DIR)
+        list(GET PYTHON_PATH_LIST 1 Python_LIBRARY)
+        set(Python_INCLUDE_DIR "${Python_INCLUDE_DIR}" CACHE PATH "Python include directory" FORCE)
+        set(Python_LIBRARY "${Python_LIBRARY}" CACHE FILEPATH "Python import library" FORCE)
+      endif()
+    endif()
+  endif()
   find_package(Python COMPONENTS Interpreter Development.Module QUIET)
-  if(Python_Interpreter_FOUND)
+  if(EXISTS "${Python_EXECUTABLE}")
     execute_process(
       COMMAND "${Python_EXECUTABLE}" -m pybind11 --cmakedir
       RESULT_VARIABLE PYBIND11_DIR_RESULT
@@ -38,7 +57,11 @@ if(STUDIO_BUILD_PYTHON)
       OUTPUT_STRIP_TRAILING_WHITESPACE
       ERROR_QUIET
     )
+    string(REPLACE "\"" "" PYBIND11_DIR "${PYBIND11_DIR}")
+    file(TO_CMAKE_PATH "${PYBIND11_DIR}" PYBIND11_DIR)
+    message(STATUS "Python=${Python_EXECUTABLE}; pybind11 result=${PYBIND11_DIR_RESULT}; dir=${PYBIND11_DIR}")
     if(PYBIND11_DIR_RESULT EQUAL 0 AND EXISTS "${PYBIND11_DIR}")
+      set(pybind11_DIR "${PYBIND11_DIR}" CACHE PATH "The directory containing pybind11Config.cmake" FORCE)
       list(APPEND CMAKE_PREFIX_PATH "${PYBIND11_DIR}")
     endif()
   endif()

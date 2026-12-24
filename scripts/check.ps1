@@ -14,14 +14,23 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $cmakePath = Join-Path $root '.venv\Scripts\cmake.exe'
 $cmakeCommand = Get-Command cmake -ErrorAction SilentlyContinue
 if (-not (Test-Path -LiteralPath $cmakePath) -and $cmakeCommand) { $cmakePath = $cmakeCommand.Source }
+$ctestPath = Join-Path $root '.venv\Scripts\ctest.exe'
+$devCandidates = @(
+    'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\Tools\VsDevCmd.bat',
+    'C:\Program Files\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat'
+)
+$devCmd = $devCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 $compiler = Get-Command cl,clang-cl,clang++,g++ -ErrorAction SilentlyContinue | Select-Object -First 1
-if ((Test-Path -LiteralPath $cmakePath) -and $compiler) {
+if ((Test-Path -LiteralPath $cmakePath) -and $devCmd) {
+    $command = 'call "' + $devCmd + '" -arch=x64 && cd /d "' + $root + '" && "' + $cmakePath + '" --preset debug && "' + $cmakePath + '" --build --preset debug && "' + $ctestPath + '" --test-dir "' + (Join-Path $root 'build/native-debug') + '" --output-on-failure'
+    cmd.exe /d /s /c $command
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} elseif ((Test-Path -LiteralPath $cmakePath) -and $compiler) {
     & $cmakePath --preset debug
     & $cmakePath --build --preset debug
-    & $cmakePath --build --preset debug --target studio_native_tests
-    & (Join-Path $root '.venv\Scripts\ctest.exe') --test-dir (Join-Path $root 'build/native-debug') --output-on-failure
+    & $ctestPath --test-dir (Join-Path $root 'build/native-debug') --output-on-failure
 } elseif (Test-Path -LiteralPath $cmakePath) {
-    Write-Host "CMake is available but no C++ compiler was found; native compilation was skipped."
+    Write-Host "CMake is available but no Visual Studio developer environment or C++ compiler was found; native compilation was skipped."
 } else {
     Write-Host "CMake not found; skipped native compilation."
 }

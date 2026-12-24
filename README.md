@@ -23,7 +23,7 @@ compiler is installed:
 powershell -ExecutionPolicy Bypass -File .\scripts\check.ps1
 ```
 
-The Python checks use only the standard library. Native checks run when CMake and a C++20 compiler are available. PySide6 and pybind11 are optional until the native/UI environment is provisioned.
+The Python checks use the project virtual environment. Native checks run when CMake and a C++20 compiler are available. The checked-in scripts automatically locate the Visual Studio x64 developer environment.
 
 ## Launch the desktop editor
 
@@ -57,11 +57,16 @@ Regenerate a render plan:
 
 ## Native build
 
-The C++20 target builds the session/telemetry core and, when Python development
-headers and pybind11 are available, emits `screen_studio\capture_engine.pyd`.
+The C++20 target builds the session/telemetry core and emits
+`screen_studio\capture_engine.pyd` when Python development headers and pybind11
+are available. Debug and Release builds have been verified with Visual Studio
+Build Tools.
 The current source intentionally keeps the Windows Graphics Capture, Media
 Foundation/WASAPI, and FFmpeg integrations behind this native boundary; the
 synthetic backend never presents its JSON artifacts as a real video file.
+
+The build script automatically locates the Visual Studio x64 developer command
+environment, so it does not require a manually opened Developer Command Prompt.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1

@@ -8,3 +8,4 @@ build/
 *.obj
 *.lib
 *.exe
+*.pdb
