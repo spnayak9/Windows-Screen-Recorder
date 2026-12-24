@@ -2,10 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-import shutil
 import subprocess
-from typing import Sequence
 
+from .media_tools import MediaToolNotFoundError, resolve_media_tool
 from .models import Project
 from .render_plan import write_render_plan
 
@@ -19,7 +18,10 @@ class ExportResult:
 
 
 def find_ffmpeg() -> str | None:
-    return shutil.which("ffmpeg")
+    try:
+        return resolve_media_tool("ffmpeg")
+    except MediaToolNotFoundError:
+        return None
 
 
 def build_ffmpeg_command(project: Project, output_path: str | Path, ffmpeg: str = "ffmpeg") -> list[str]:
@@ -32,7 +34,19 @@ def build_ffmpeg_command(project: Project, output_path: str | Path, ffmpeg: str 
     source = next((item.get("path") for item in project.media if item.get("kind") == "screen"), None)
     if not source or str(source).startswith("synthetic://"):
         raise ValueError("a real screen media source is required for FFmpeg export")
-    return [ffmpeg, "-y", "-i", str(source), "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p", str(output_path)]
+    source_path = Path(source)
+    if not source_path.is_file():
+        raise FileNotFoundError(f"The recorded screen file does not exist: {source_path}")
+    codec = str(project.export.get("video_codec", "libx264") or "libx264")
+    command = [ffmpeg, "-hide_banner", "-y", "-i", str(source_path)]
+    if codec == "copy" and not project.cameras:
+        command.extend(["-c:v", "copy"])
+    elif codec in {"libx264", "libx264_hq"}:
+        command.extend(["-c:v", "libx264", "-preset", "medium", "-crf", "18" if codec == "libx264_hq" else "23", "-pix_fmt", "yuv420p"])
+    else:
+        command.extend(["-c:v", codec, "-pix_fmt", "yuv420p"])
+    command.extend(["-movflags", "+faststart", str(output_path)])
+    return command
 
 
 def export_project(project: Project, output_path: str | Path, *, run_ffmpeg: bool = True) -> ExportResult:
@@ -41,10 +55,23 @@ def export_project(project: Project, output_path: str | Path, *, run_ffmpeg: boo
     plan_path = output.with_suffix(output.suffix + ".render-plan.json")
     write_render_plan(project, plan_path)
 
-    ffmpeg = find_ffmpeg()
-    if run_ffmpeg and ffmpeg:
+    if run_ffmpeg:
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError("FFmpeg was not found. Set FFMPEG_PATH or place ffmpeg.exe in the Driver folder.")
         command = tuple(build_ffmpeg_command(project, output, ffmpeg))
-        subprocess.run(command, check=True)
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "FFmpeg returned no diagnostics")[-4000:]
+            raise RuntimeError(f"FFmpeg export failed with code {completed.returncode}.\n{detail}")
         return ExportResult(output, plan_path, "ffmpeg", command)
 
     # The render plan is the honest artifact when no decoder/encoder is

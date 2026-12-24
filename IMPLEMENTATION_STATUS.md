@@ -10,10 +10,12 @@
 - Synthetic capture fallback that writes a session manifest and cursor telemetry.
 - PySide6 editor UI with preview, project open/save, capture controls, timeline split/trim, auto-zoom, and export-plan actions, plus a Tkinter development fallback.
 - Headless `--demo` and `--export-plan` CLI commands.
-- 18 unit tests and a PowerShell check script.
+- 23 Python unit tests and a PowerShell check script.
 - C++20 native session/telemetry core with standalone CTest target.
 - Visual Studio x64 Debug and Release builds verified; `screen_studio\capture_engine.cp313-win_amd64.pyd` loads through `NativeCaptureAdapter`.
 - Native adapter round-trip and offscreen UI capture-cycle tests pass.
+- Real full-desktop and visible-window capture through FFmpeg `gdigrab`, with cursor drawing disabled, monitor/window enumeration, and software/NVENC/QSV/AMF encoder options.
+- FFmpeg export from a captured MKV to MP4, with actionable missing-source and encoder diagnostics.
 
 ## Remaining native media work
 
@@ -24,8 +26,9 @@ The project virtual environment contains CMake, Ninja, pybind11, PySide6, and py
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
-The remaining production media work is actual WGC/D3D11 frame acquisition,
-Media Foundation or FFmpeg hardware encoding, WASAPI system/microphone tracks,
-and frame compositing. The current native engine is intentionally a tested
-session/telemetry backend; it does not pretend its JSON artifacts are real
-screen video. The Python model and UI are ready for those platform backends.
+The remaining production media work is a native WGC/D3D11 frame-acquisition
+backend, WASAPI system/microphone tracks, low-level global input hooks, and
+frame-level compositing of smoothed cursor sprites and zoom transforms. The
+current `gdigrab` backend is the working legacy path and intentionally keeps
+cursor telemetry separate from the captured pixels; the Python model and UI
+are ready for the native media backends.

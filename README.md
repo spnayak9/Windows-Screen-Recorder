@@ -7,6 +7,8 @@ A clean-room, Windows-first screen recording/editor prototype. It contains:
 - a non-destructive clip timeline with split/trim/undo/redo;
 - versioned atomic project files and render-plan export;
 - a PySide6 editor UI with preview, project open/save, timeline split/trim, capture controls, auto-zoom, and export-plan actions;
+- real Windows desktop/window capture through the FFmpeg `gdigrab` backend, with monitor/window selection and software or hardware H.264 encoder selection;
+- bundled FFmpeg discovery compatible with the Teleprompter Windows App layout (`Driver\ffmpeg.exe`), `FFMPEG_PATH`, and `PATH`;
 - a Tkinter fallback for development when PySide6 is unavailable;
 - standalone Python and C++ tests.
 
@@ -32,8 +34,17 @@ The Python checks use the project virtual environment. Native checks run when CM
 ```
 
 The editor opens with a deterministic project so the preview, timeline, cursor
-overlay, and auto-zoom tools can be exercised immediately. Use **Start capture**
-and **Stop** for a synthetic capture session until the native extension is built.
+overlay, and auto-zoom tools can be exercised immediately. Select **Entire
+desktop** or **Window** in the **Capture source** panel, choose a monitor/window
+and encoder, then use **Start capture** and **Stop**. The recording is written
+as `screen.mkv`; **Export media** converts it to MP4.
+
+If FFmpeg is installed somewhere else, set its path before launching:
+
+```powershell
+$env:FFMPEG_PATH = 'C:\path\to\ffmpeg.exe'
+& .\.venv\Scripts\python.exe -m screen_studio.main
+```
 
 ## Headless commands
 
@@ -61,9 +72,10 @@ The C++20 target builds the session/telemetry core and emits
 `screen_studio\capture_engine.pyd` when Python development headers and pybind11
 are available. Debug and Release builds have been verified with Visual Studio
 Build Tools.
-The current source intentionally keeps the Windows Graphics Capture, Media
-Foundation/WASAPI, and FFmpeg integrations behind this native boundary; the
-synthetic backend never presents its JSON artifacts as a real video file.
+The current real capture path uses FFmpeg `gdigrab` as a reliable legacy
+backend. The synthetic backend never presents its JSON artifacts as a real
+video file. Windows Graphics Capture/D3D11, Media Foundation/WASAPI, and
+frame-level cursor/zoom compositing remain planned native production backends.
 
 The build script automatically locates the Visual Studio x64 developer command
 environment, so it does not require a manually opened Developer Command Prompt.

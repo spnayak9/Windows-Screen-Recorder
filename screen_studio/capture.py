@@ -19,6 +19,11 @@ class CaptureRequest:
     fps: int = 30
     system_audio: bool = False
     microphone: bool = False
+    monitor_index: int = -1
+    window_title: str = ""
+    video_codec: str = "libx264"
+    output_file: Path | None = None
+    ffmpeg_path: str | None = None
 
 
 class SyntheticCaptureEngine:
@@ -132,7 +137,11 @@ class NativeCaptureAdapter:
         )
 
 
-def create_engine() -> Any:
+def create_engine(request: CaptureRequest | None = None) -> Any:
+    if request is not None and request.source_kind in {"screen", "monitor", "window"}:
+        from .screen_capture import FFmpegScreenCaptureEngine
+
+        return FFmpegScreenCaptureEngine()
     try:
         from . import capture_engine  # type: ignore
 

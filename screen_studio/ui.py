@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QComboBox,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -33,6 +34,7 @@ from .export import export_project
 from .models import CameraRegion, Clip, CursorSample, Project
 from .preview import PreviewWidget
 from .render_plan import write_render_plan
+from .screen_capture import enumerate_monitors, enumerate_windows
 from .timeline import TimelineModel
 
 
@@ -143,6 +145,26 @@ class ScreenStudioWindow(QMainWindow):
         zoom_form.addRow(self.split_button)
         zoom_form.addRow(self.trim_button)
 
+        self.source_combo = QComboBox()
+        self.source_combo.addItem("Entire desktop", "screen")
+        self.source_combo.addItem("Window", "window")
+        self.source_combo.currentIndexChanged.connect(self._refresh_capture_targets)
+        self.capture_target = QComboBox()
+        refresh_targets = QPushButton("Refresh targets")
+        refresh_targets.clicked.connect(self._refresh_capture_targets)
+        self.codec_combo = QComboBox()
+        self.codec_combo.addItem("Software H.264", "libx264")
+        self.codec_combo.addItem("Software H.264 high quality", "libx264_hq")
+        self.codec_combo.addItem("NVIDIA NVENC", "h264_nvenc")
+        self.codec_combo.addItem("Intel Quick Sync", "h264_qsv")
+        self.codec_combo.addItem("AMD AMF", "h264_amf")
+        capture_group = QGroupBox("Capture source")
+        capture_form = QFormLayout(capture_group)
+        capture_form.addRow("Source", self.source_combo)
+        capture_form.addRow("Target", self.capture_target)
+        capture_form.addRow(refresh_targets)
+        capture_form.addRow("Encoder", self.codec_combo)
+
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.addWidget(QLabel("Project"))
@@ -150,6 +172,7 @@ class ScreenStudioWindow(QMainWindow):
         right_layout.addWidget(QLabel("Camera regions"))
         right_layout.addWidget(self.zoom_list)
         right_layout.addWidget(zoom_group)
+        right_layout.addWidget(capture_group)
         right_layout.addStretch(1)
 
         top = QSplitter(Qt.Orientation.Horizontal)
@@ -196,6 +219,7 @@ class ScreenStudioWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.setInterval(33)
         self.timer.timeout.connect(self._tick)
+        self._refresh_capture_targets()
 
     def _build_menu(self) -> None:
         file_menu = self.menuBar().addMenu("File")
@@ -227,6 +251,29 @@ class ScreenStudioWindow(QMainWindow):
             self.zoom_list.addItem(item)
         self.stop_button.setEnabled(self.capture_engine is not None)
         self.capture_button.setEnabled(self.capture_engine is None)
+
+    def _refresh_capture_targets(self) -> None:
+        if not hasattr(self, "capture_target"):
+            return
+        previous = self.capture_target.currentData()
+        self.capture_target.blockSignals(True)
+        self.capture_target.clear()
+        if self.source_combo.currentData() == "window":
+            windows = enumerate_windows()
+            for window in windows:
+                self.capture_target.addItem(window.title, window.title)
+            if not windows:
+                self.capture_target.addItem("No visible windows found", "")
+        else:
+            self.capture_target.addItem("All displays", -1)
+            for monitor in enumerate_monitors():
+                label = f"{monitor.name} ({monitor.width}x{monitor.height})"
+                self.capture_target.addItem(label, monitor.index)
+            if previous is not None:
+                index = self.capture_target.findData(previous)
+                if index >= 0:
+                    self.capture_target.setCurrentIndex(index)
+        self.capture_target.blockSignals(False)
 
     def _set_time(self, time_us: int) -> None:
         time_us = min(max(0, int(time_us)), max(0, self.project.duration_us))
@@ -300,8 +347,23 @@ class ScreenStudioWindow(QMainWindow):
 
     def _start_capture(self) -> None:
         capture_dir = Path.cwd() / "build" / "captures" / datetime.now().strftime("session-%Y%m%d-%H%M%S")
-        self.capture_request = CaptureRequest(capture_dir, source_kind="synthetic", fps=30)
-        self.capture_engine = create_engine()
+        source_kind = str(self.source_combo.currentData() or "screen")
+        target = self.capture_target.currentData()
+        monitor_index = int(target) if source_kind == "screen" and target is not None else -1
+        window_title = str(target or "") if source_kind == "window" else ""
+        output_file = capture_dir / "screen.mkv"
+        self.capture_request = CaptureRequest(
+            capture_dir,
+            source_kind=source_kind,
+            width=1920,
+            height=1080,
+            fps=60,
+            monitor_index=monitor_index,
+            window_title=window_title,
+            video_codec=str(self.codec_combo.currentData() or "libx264"),
+            output_file=output_file,
+        )
+        self.capture_engine = create_engine(self.capture_request)
         try:
             metadata = self.capture_engine.start(self.capture_request)
         except Exception as exc:  # noqa: BLE001 - surface backend errors in UI
@@ -309,7 +371,7 @@ class ScreenStudioWindow(QMainWindow):
             QMessageBox.critical(self, "Capture failed", str(exc))
             return
         self.capture_started_ns = time.perf_counter_ns()
-        self.project = Project(duration_us=1, media=[{"id": "screen-1", "kind": "screen", "path": str(capture_dir / "screen.mp4")}])
+        self.project = Project(duration_us=1, media=[{"id": "screen-1", "kind": "screen", "path": str(output_file)}])
         self.timeline = TimelineModel(self.project)
         self.timer.start()
         self._refresh_ui()

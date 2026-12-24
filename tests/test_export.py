@@ -19,6 +19,12 @@ class ExportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_ffmpeg_command(demo_project(), Path("export.mp4"))
 
+    def test_ffmpeg_command_rejects_missing_recording(self):
+        project = demo_project()
+        project.media = [{"id": "screen-1", "kind": "screen", "path": "missing-screen.mkv"}]
+        with self.assertRaises(FileNotFoundError):
+            build_ffmpeg_command(project, Path("export.mp4"))
+
 
 if __name__ == "__main__":
     unittest.main()
