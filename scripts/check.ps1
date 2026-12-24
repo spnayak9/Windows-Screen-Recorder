@@ -1,7 +1,8 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+$venvPython = Join-Path $root '.venv\Scripts\python.exe'
 $pythonCommand = Get-Command python -ErrorAction SilentlyContinue
-$pythonPath = if ($pythonCommand) { $pythonCommand.Source } else { $null }
+$pythonPath = if (Test-Path -LiteralPath $venvPython) { $venvPython } elseif ($pythonCommand) { $pythonCommand.Source } else { $null }
 if (-not $pythonPath) {
     $candidate = 'C:\Users\Shakti prasad Nayak\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe'
     if (Test-Path -LiteralPath $candidate) { $pythonPath = $candidate }
@@ -10,11 +11,17 @@ if (-not $pythonPath) { throw "Python 3.11+ was not found." }
 & $pythonPath (Join-Path $root 'scripts/check.py')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$cmake = Get-Command cmake -ErrorAction SilentlyContinue
-if ($cmake) {
-    & $cmake.Source --preset debug
-    & $cmake.Source --build --preset debug
-    ctest --test-dir (Join-Path $root 'build/native-debug') --output-on-failure
+$cmakePath = Join-Path $root '.venv\Scripts\cmake.exe'
+$cmakeCommand = Get-Command cmake -ErrorAction SilentlyContinue
+if (-not (Test-Path -LiteralPath $cmakePath) -and $cmakeCommand) { $cmakePath = $cmakeCommand.Source }
+$compiler = Get-Command cl,clang-cl,clang++,g++ -ErrorAction SilentlyContinue | Select-Object -First 1
+if ((Test-Path -LiteralPath $cmakePath) -and $compiler) {
+    & $cmakePath --preset debug
+    & $cmakePath --build --preset debug
+    & $cmakePath --build --preset debug --target studio_native_tests
+    & (Join-Path $root '.venv\Scripts\ctest.exe') --test-dir (Join-Path $root 'build/native-debug') --output-on-failure
+} elseif (Test-Path -LiteralPath $cmakePath) {
+    Write-Host "CMake is available but no C++ compiler was found; native compilation was skipped."
 } else {
     Write-Host "CMake not found; skipped native compilation."
 }

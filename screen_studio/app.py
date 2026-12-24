@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 import tempfile
+import argparse
 
 from .auto_zoom import suggest_zoom_regions
 from .capture import CaptureRequest, SyntheticCaptureEngine
 from .models import Clip, CursorSample, Project
+from .export import export_project
 from .render_plan import write_render_plan
 
 
@@ -33,28 +35,60 @@ def run_demo(output_dir: str | Path) -> Path:
 
 def launch() -> None:
     try:
-        from PySide6.QtWidgets import QApplication, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget
+        from PySide6.QtWidgets import QApplication
+        from .ui import ScreenStudioWindow
     except ImportError:
         import tkinter as tk
 
         root = tk.Tk()
-        root.title("Screen Studio MVP")
-        label = tk.Label(root, text="Screen Studio MVP\nPySide6 is not installed; headless demo is available.")
+        root.title("Screen Studio")
+        label = tk.Label(root, text="Screen Studio\nPySide6 is not installed; use --demo for a headless project.")
         label.pack(padx=24, pady=24)
         tk.Button(root, text="Create demo project", command=lambda: run_demo(Path(tempfile.gettempdir()) / "screen-studio-demo")).pack(pady=8)
         root.mainloop()
         return
 
     app = QApplication([])
-    window = QMainWindow()
-    window.setWindowTitle("Screen Studio MVP")
-    button = QPushButton("Create demo project and render plan")
-    button.clicked.connect(lambda: run_demo(Path(tempfile.gettempdir()) / "screen-studio-demo"))
-    root = QWidget()
-    layout = QVBoxLayout(root)
-    layout.addWidget(QLabel("Clean-room screen recording/editor MVP"))
-    layout.addWidget(button)
-    window.setCentralWidget(root)
-    window.resize(520, 180)
+    window = ScreenStudioWindow(demo_project())
     window.show()
     app.exec()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Screen Studio clean-room recorder/editor")
+    parser.add_argument("--demo", action="store_true", help="create a deterministic demo project and render plan")
+    parser.add_argument("--project", type=Path, help="open a .screenstudio project")
+    parser.add_argument("--output", type=Path, help="output directory for --demo or output file for --export-plan")
+    parser.add_argument("--export-plan", action="store_true", help="write a render plan for --project without opening the UI")
+    parser.add_argument("--no-ui", action="store_true", help="never start the desktop UI")
+    args = parser.parse_args(argv)
+
+    if args.demo:
+        destination = args.output or (Path.cwd() / "build" / "demo-output")
+        plan = run_demo(destination)
+        print(f"Project: {destination / 'demo.screenstudio'}")
+        print(f"Render plan: {plan}")
+        return 0
+
+    if args.export_plan:
+        if not args.project:
+            parser.error("--export-plan requires --project")
+        project = Project.load(args.project)
+        destination = args.output or args.project.with_suffix(".render-plan.json")
+        print(write_render_plan(project, destination))
+        return 0
+
+    if args.no_ui:
+        parser.error("--no-ui requires --demo or --export-plan")
+    if args.project:
+        try:
+            from PySide6.QtWidgets import QApplication
+            from .ui import ScreenStudioWindow
+        except ImportError:
+            parser.error("PySide6 is required to open a project")
+        app = QApplication([])
+        window = ScreenStudioWindow(Project.load(args.project), args.project)
+        window.show()
+        return app.exec()
+    launch()
+    return 0

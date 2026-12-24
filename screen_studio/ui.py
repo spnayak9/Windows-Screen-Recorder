@@ -1,0 +1,392 @@
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+import time
+
+from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtGui import QAction, QCursor, QFont
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QDoubleSpinBox,
+    QSplitter,
+    QStatusBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .auto_zoom import suggest_zoom_regions
+from .capture import CaptureRequest, create_engine
+from .export import export_project
+from .models import CameraRegion, Clip, CursorSample, Project
+from .preview import PreviewWidget
+from .render_plan import write_render_plan
+from .timeline import TimelineModel
+
+
+class TimelineWidget(QWidget):
+    playheadChanged = Signal(int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.project: Project | None = None
+        self.time_us = 0
+        self.setMinimumHeight(130)
+        self.setMouseTracking(True)
+
+    def set_project(self, project: Project | None) -> None:
+        self.project = project
+        self.update()
+
+    def set_time(self, time_us: int) -> None:
+        self.time_us = max(0, int(time_us))
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt API name
+        from PySide6.QtGui import QColor, QPainter, QPen
+
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#151a21"))
+        project = self.project
+        if not project or project.duration_us <= 0:
+            painter.setPen(QColor("#9aa5b1"))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Timeline is empty")
+            return
+        left, right = 12.0, float(self.width() - 12)
+        ruler_y = 22.0
+        painter.setPen(QPen(QColor("#697586"), 1))
+        duration = float(project.duration_us)
+        for i in range(0, 11):
+            x = left + (right - left) * i / 10
+            painter.drawLine(x, ruler_y - 5, x, ruler_y + 5)
+            painter.drawText(x - 20, 14, 40, 16, Qt.AlignmentFlag.AlignCenter, f"{duration * i / 10 / 1_000_000:.1f}")
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#2f80ed"))
+        for clip in project.clips:
+            start = left + (right - left) * clip.timeline_in_us / duration
+            end = left + (right - left) * clip.timeline_out_us / duration
+            painter.drawRoundedRect(start, 42, max(4.0, end - start), 28, 4, 4)
+        painter.setBrush(QColor(45, 212, 167, 150))
+        for region in project.cameras:
+            start = left + (right - left) * region.start_us / duration
+            end = left + (right - left) * region.end_us / duration
+            painter.drawRoundedRect(start, 78, max(3.0, end - start), 18, 3, 3)
+        painter.setBrush(QColor("#ef4444"))
+        playhead_x = left + (right - left) * min(duration, self.time_us) / duration
+        painter.drawRect(playhead_x - 1, 28, 2, 78)
+        painter.setPen(QColor("#c7d0db"))
+        painter.drawText(12, 48, "VIDEO")
+        painter.drawText(12, 91, "ZOOM")
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if self.project and self.project.duration_us > 0 and event.button() == Qt.MouseButton.LeftButton:
+            left, right = 12.0, float(self.width() - 12)
+            ratio = min(1.0, max(0.0, (event.position().x() - left) / max(1.0, right - left)))
+            self.playheadChanged.emit(round(ratio * self.project.duration_us))
+        super().mousePressEvent(event)
+
+
+class ScreenStudioWindow(QMainWindow):
+    def __init__(self, project: Project | None = None, project_path: Path | None = None) -> None:
+        super().__init__()
+        self.project = project or Project(duration_us=10_000_000)
+        self.project_path = project_path
+        self.timeline = TimelineModel(self.project)
+        self.capture_engine = None
+        self.capture_request: CaptureRequest | None = None
+        self.capture_started_ns = 0
+        self.playing = False
+        self._build_ui()
+        self._refresh_ui()
+
+    def _build_ui(self) -> None:
+        self.setWindowTitle("Screen Studio")
+        self.resize(1180, 760)
+        self.setStatusBar(QStatusBar(self))
+        self._build_menu()
+
+        self.preview = PreviewWidget()
+        self.preview.clicked.connect(self._preview_clicked)
+        self.timeline_view = TimelineWidget()
+        self.timeline_view.playheadChanged.connect(self._set_time)
+        self.time_slider = QSlider(Qt.Orientation.Horizontal)
+        self.time_slider.setRange(0, 10_000_000)
+        self.time_slider.valueChanged.connect(self._set_time)
+
+        self.info_label = QLabel()
+        self.info_label.setWordWrap(True)
+        self.zoom_list = QListWidget()
+        self.zoom_list.setMinimumHeight(150)
+        self.zoom_scale = QDoubleSpinBox()
+        self.zoom_scale.setRange(1.0, 4.0)
+        self.zoom_scale.setSingleStep(0.1)
+        self.zoom_scale.setValue(1.8)
+        self.split_button = QPushButton("Split at playhead")
+        self.split_button.clicked.connect(self._split_at_playhead)
+        self.trim_button = QPushButton("Trim clip to playhead")
+        self.trim_button.clicked.connect(self._trim_at_playhead)
+        zoom_group = QGroupBox("Timeline tools")
+        zoom_form = QFormLayout(zoom_group)
+        zoom_form.addRow("Zoom scale", self.zoom_scale)
+        zoom_form.addRow(self.split_button)
+        zoom_form.addRow(self.trim_button)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.addWidget(QLabel("Project"))
+        right_layout.addWidget(self.info_label)
+        right_layout.addWidget(QLabel("Camera regions"))
+        right_layout.addWidget(self.zoom_list)
+        right_layout.addWidget(zoom_group)
+        right_layout.addStretch(1)
+
+        top = QSplitter(Qt.Orientation.Horizontal)
+        top.addWidget(self.preview)
+        top.addWidget(right)
+        top.setStretchFactor(0, 4)
+        top.setStretchFactor(1, 1)
+
+        controls = QHBoxLayout()
+        self.new_button = QPushButton("New")
+        self.open_button = QPushButton("Open")
+        self.save_button = QPushButton("Save")
+        self.capture_button = QPushButton("Start capture")
+        self.stop_button = QPushButton("Stop")
+        self.auto_zoom_button = QPushButton("Auto-zoom")
+        self.export_button = QPushButton("Export plan")
+        self.media_export_button = QPushButton("Export media")
+        self.play_button = QPushButton("Play")
+        self.new_button.clicked.connect(self._new_project)
+        self.open_button.clicked.connect(self._open_project)
+        self.save_button.clicked.connect(self._save_project)
+        self.capture_button.clicked.connect(self._start_capture)
+        self.stop_button.clicked.connect(self._stop_capture)
+        self.auto_zoom_button.clicked.connect(self._auto_zoom)
+        self.export_button.clicked.connect(self._export_plan)
+        self.media_export_button.clicked.connect(self._export_media)
+        self.play_button.clicked.connect(self._toggle_play)
+        for button in (self.new_button, self.open_button, self.save_button, self.capture_button, self.stop_button, self.auto_zoom_button, self.export_button, self.media_export_button, self.play_button):
+            controls.addWidget(button)
+
+        timeline_box = QWidget()
+        timeline_layout = QVBoxLayout(timeline_box)
+        timeline_layout.setContentsMargins(0, 0, 0, 0)
+        timeline_layout.addWidget(self.timeline_view)
+        timeline_layout.addWidget(self.time_slider)
+
+        root = QWidget()
+        root_layout = QVBoxLayout(root)
+        root_layout.addWidget(top, 1)
+        root_layout.addLayout(controls)
+        root_layout.addWidget(timeline_box)
+        self.setCentralWidget(root)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(33)
+        self.timer.timeout.connect(self._tick)
+
+    def _build_menu(self) -> None:
+        file_menu = self.menuBar().addMenu("File")
+        for title, callback, shortcut in (("New", self._new_project, "Ctrl+N"), ("Open", self._open_project, "Ctrl+O"), ("Save", self._save_project, "Ctrl+S"), ("Quit", self.close, "Ctrl+Q")):
+            action = QAction(title, self)
+            action.triggered.connect(callback)
+            action.setShortcut(shortcut)
+            file_menu.addAction(action)
+        capture_menu = self.menuBar().addMenu("Capture")
+        action = QAction("Start capture", self)
+        action.triggered.connect(self._start_capture)
+        capture_menu.addAction(action)
+        action = QAction("Stop capture", self)
+        action.triggered.connect(self._stop_capture)
+        capture_menu.addAction(action)
+
+    def _refresh_ui(self) -> None:
+        self.preview.set_project(self.project)
+        self.timeline_view.set_project(self.project)
+        self.time_slider.setRange(0, max(1, self.project.duration_us))
+        self.info_label.setText(
+            f"Duration: {self.project.duration_us / 1_000_000:.2f}s\n"
+            f"Clips: {len(self.project.clips)}\nCursor samples: {len(self.project.cursor)}\n"
+            f"Backend: {'recording' if self.capture_engine else 'idle'}"
+        )
+        self.zoom_list.clear()
+        for index, region in enumerate(self.project.cameras, 1):
+            item = QListWidgetItem(f"{index}. {region.start_us / 1e6:.2f}s–{region.end_us / 1e6:.2f}s  ×{region.scale:.1f}  ({region.mode})")
+            self.zoom_list.addItem(item)
+        self.stop_button.setEnabled(self.capture_engine is not None)
+        self.capture_button.setEnabled(self.capture_engine is None)
+
+    def _set_time(self, time_us: int) -> None:
+        time_us = min(max(0, int(time_us)), max(0, self.project.duration_us))
+        self.time_slider.blockSignals(True)
+        self.time_slider.setValue(time_us)
+        self.time_slider.blockSignals(False)
+        self.preview.set_time(time_us)
+        self.timeline_view.set_time(time_us)
+
+    def _tick(self) -> None:
+        if self.capture_engine is not None:
+            elapsed = (time.perf_counter_ns() - self.capture_started_ns) // 1000
+            screen = QApplication.primaryScreen()
+            geometry = screen.availableGeometry() if screen else None
+            position = QCursor.pos()
+            u = (position.x() - geometry.left()) / max(1, geometry.width()) if geometry else 0.5
+            v = (position.y() - geometry.top()) / max(1, geometry.height()) if geometry else 0.5
+            self.capture_engine.record_cursor(u, v, time_us=elapsed)
+            self._set_time(elapsed)
+        elif self.playing:
+            next_time = self.time_slider.value() + 33_000
+            if next_time >= self.project.duration_us:
+                self.playing = False
+                next_time = 0
+            self._set_time(next_time)
+
+    def _preview_clicked(self, u: float, v: float) -> None:
+        if self.capture_engine is not None:
+            elapsed = (time.perf_counter_ns() - self.capture_started_ns) // 1000
+            self.capture_engine.record_cursor(u, v, event="click", button=1, time_us=elapsed)
+            self.project.cursor.append(CursorSample(elapsed, u, v, "click", 1).normalized())
+            self.project.cursor.sort(key=lambda sample: sample.time_us)
+            self._set_time(elapsed)
+            self._refresh_ui()
+
+    def _new_project(self) -> None:
+        if self.capture_engine is not None:
+            self._stop_capture()
+        self.project = Project(duration_us=10_000_000)
+        self.project.clips = [Clip("screen-1", 0, self.project.duration_us, 0, self.project.duration_us)]
+        self.timeline = TimelineModel(self.project)
+        self.project_path = None
+        self._refresh_ui()
+        self.statusBar().showMessage("Created a new project")
+
+    def _open_project(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, "Open project", "", "Screen Studio project (*.screenstudio);;JSON (*.json)")
+        if not filename:
+            return
+        try:
+            self.project = Project.load(filename)
+            self.timeline = TimelineModel(self.project)
+            self.project_path = Path(filename)
+            self._refresh_ui()
+            self.statusBar().showMessage(f"Opened {filename}")
+        except Exception as exc:  # noqa: BLE001 - surface file errors in UI
+            QMessageBox.critical(self, "Open failed", str(exc))
+
+    def _save_project(self) -> None:
+        path = self.project_path
+        if path is None:
+            filename, _ = QFileDialog.getSaveFileName(self, "Save project", "project.screenstudio", "Screen Studio project (*.screenstudio)")
+            if not filename:
+                return
+            path = Path(filename)
+            if path.suffix.lower() != ".screenstudio":
+                path = path.with_suffix(".screenstudio")
+            self.project_path = path
+        self.project.save_atomic(path)
+        self.statusBar().showMessage(f"Saved {path}")
+
+    def _start_capture(self) -> None:
+        capture_dir = Path.cwd() / "build" / "captures" / datetime.now().strftime("session-%Y%m%d-%H%M%S")
+        self.capture_request = CaptureRequest(capture_dir, source_kind="synthetic", fps=30)
+        self.capture_engine = create_engine()
+        try:
+            metadata = self.capture_engine.start(self.capture_request)
+        except Exception as exc:  # noqa: BLE001 - surface backend errors in UI
+            self.capture_engine = None
+            QMessageBox.critical(self, "Capture failed", str(exc))
+            return
+        self.capture_started_ns = time.perf_counter_ns()
+        self.project = Project(duration_us=1, media=[{"id": "screen-1", "kind": "screen", "path": str(capture_dir / "screen.mp4")}])
+        self.timeline = TimelineModel(self.project)
+        self.timer.start()
+        self._refresh_ui()
+        self.statusBar().showMessage(f"Recording with {metadata['backend']} into {capture_dir}")
+
+    def _stop_capture(self) -> None:
+        if self.capture_engine is None or self.capture_request is None:
+            return
+        duration_us = max(1, (time.perf_counter_ns() - self.capture_started_ns) // 1000)
+        self.timer.stop()
+        try:
+            self.project = self.capture_engine.stop(self.capture_request, duration_us)
+            self.project.clips = [Clip("screen-1", 0, self.project.duration_us, 0, self.project.duration_us)]
+            self.project.cameras = suggest_zoom_regions(self.project.cursor, self.project.duration_us)
+            self.timeline = TimelineModel(self.project)
+            self.statusBar().showMessage(f"Capture complete: {self.project.duration_us / 1_000_000:.2f}s")
+        except Exception as exc:  # noqa: BLE001 - surface backend errors in UI
+            QMessageBox.critical(self, "Capture finalization failed", str(exc))
+        finally:
+            self.capture_engine = None
+            self.capture_request = None
+            self._refresh_ui()
+
+    def _auto_zoom(self) -> None:
+        self.project.cameras = suggest_zoom_regions(self.project.cursor, self.project.duration_us)
+        self._refresh_ui()
+        self.statusBar().showMessage(f"Generated {len(self.project.cameras)} camera regions")
+
+    def _split_at_playhead(self) -> None:
+        try:
+            index = next(i for i, clip in enumerate(self.project.clips) if clip.timeline_in_us < self.time_slider.value() < clip.timeline_out_us)
+            self.timeline.split(index, self.time_slider.value())
+            self._refresh_ui()
+        except (StopIteration, ValueError) as exc:
+            self.statusBar().showMessage(str(exc))
+
+    def _trim_at_playhead(self) -> None:
+        try:
+            index = next(i for i, clip in enumerate(self.project.clips) if clip.timeline_in_us < self.time_slider.value() < clip.timeline_out_us)
+            clip = self.project.clips[index].normalized()
+            if self.time_slider.value() - clip.timeline_in_us < clip.timeline_out_us - self.time_slider.value():
+                self.timeline.trim(index, self.time_slider.value(), clip.timeline_out_us)
+            else:
+                self.timeline.trim(index, clip.timeline_in_us, self.time_slider.value())
+            self._refresh_ui()
+        except (StopIteration, ValueError) as exc:
+            self.statusBar().showMessage(str(exc))
+
+    def _toggle_play(self) -> None:
+        self.playing = not self.playing
+        self.play_button.setText("Pause" if self.playing else "Play")
+        if self.playing:
+            self.timer.start()
+        elif self.capture_engine is None:
+            self.timer.stop()
+
+    def _export_plan(self) -> None:
+        filename, _ = QFileDialog.getSaveFileName(self, "Export render plan", "render-plan.json", "JSON (*.json)")
+        if not filename:
+            return
+        path = write_render_plan(self.project, filename)
+        self.statusBar().showMessage(f"Wrote render plan {path}")
+
+    def _export_media(self) -> None:
+        filename, _ = QFileDialog.getSaveFileName(self, "Export media", "export.mp4", "MP4 video (*.mp4)")
+        if not filename:
+            return
+        try:
+            result = export_project(self.project, filename)
+            if result.backend == "ffmpeg":
+                self.statusBar().showMessage(f"Exported {result.output_path}")
+            else:
+                self.statusBar().showMessage(f"FFmpeg unavailable; wrote {result.render_plan_path}")
+        except Exception as exc:  # noqa: BLE001 - surface export errors in UI
+            QMessageBox.critical(self, "Export failed", str(exc))
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if self.capture_engine is not None:
+            self._stop_capture()
+        event.accept()

@@ -8,19 +8,18 @@
 - Primary clip timeline with source-time mapping, split, trim, undo, and redo.
 - Shared JSON render-plan generation for preview/export orchestration.
 - Synthetic capture fallback that writes a session manifest and cursor telemetry.
-- PySide6 UI path plus Tkinter development fallback.
-- 11 standard-library unit tests and a PowerShell check script.
+- PySide6 editor UI with preview, project open/save, capture controls, timeline split/trim, auto-zoom, and export-plan actions, plus a Tkinter development fallback.
+- Headless `--demo` and `--export-plan` CLI commands.
+- 15 standard-library unit tests and a PowerShell check script.
 - C++20 native session/telemetry core with standalone CTest target.
 
 ## Environment-gated next step
 
-The current environment has no CMake, MSVC/Clang, Windows SDK, pybind11, or PySide6 on PATH. Therefore the C++ core and `capture_engine.pyd` were scaffolded but not compiled here. The next Windows development machine step is:
+The project virtual environment now contains CMake, Ninja, pybind11, PySide6, and pytest. This current environment still has no MSVC/Clang C++ compiler or Windows SDK, so the C++ core and `capture_engine.pyd` cannot be compiled here. The next Windows development machine step is:
 
 ```powershell
-python -m pip install pybind11
-cmake --preset debug
-cmake --build --preset debug
-ctest --test-dir build/native-debug --output-on-failure
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
-Actual WGC frame acquisition, Media Foundation encoding, WASAPI capture, and FFmpeg export should be added behind the tested native interfaces after the toolchain is available. The Python model does not pretend that synthetic artifacts are real screen recordings.
+Actual WGC frame acquisition, Media Foundation encoding, WASAPI capture, and FFmpeg frame compositing remain native integration work after the Windows toolchain is available. The Python model does not pretend that synthetic artifacts are real screen recordings.

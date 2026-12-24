@@ -4,6 +4,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+import shutil
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,11 +17,12 @@ def main() -> int:
     if not result.wasSuccessful():
         return 1
     print("Python checks passed.")
-    try:
-        cmake = subprocess.run(["cmake", "--version"], cwd=ROOT, capture_output=True, text=True)
-    except FileNotFoundError:
+    candidates = [shutil.which("cmake"), str(ROOT / ".venv" / "Scripts" / "cmake.exe")]
+    cmake_path = next((candidate for candidate in candidates if candidate and Path(candidate).exists()), None)
+    if not cmake_path:
         print("CMake not available; native build was not run.")
         return 0
+    cmake = subprocess.run([cmake_path, "--version"], cwd=ROOT, capture_output=True, text=True)
     if cmake.returncode != 0:
         print("CMake not available; native build was not run.")
         return 0
