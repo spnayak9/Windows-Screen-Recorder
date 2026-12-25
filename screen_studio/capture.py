@@ -24,6 +24,13 @@ class CaptureRequest:
     video_codec: str = "libx264"
     output_file: Path | None = None
     ffmpeg_path: str | None = None
+    encoder_name: str = "native_h264_auto"
+    quality_mode: str = "high"
+    microphone_id: str = ""
+    camera_id: str = ""
+    camera_width: int = 0
+    camera_height: int = 0
+    camera_fps: int = 0
 
 
 class SyntheticCaptureEngine:
@@ -95,8 +102,23 @@ class NativeCaptureAdapter:
         native_request.width = request.width
         native_request.height = request.height
         native_request.fps = request.fps
+        if hasattr(native_request, "output_file"):
+            native_request.output_file = str(request.output_file or request.output_dir / "screen.mp4")
+            native_request.monitor_index = request.monitor_index
+            native_request.window_title = request.window_title
+            native_request.encoder_name = request.encoder_name or "native_h264_auto"
+            native_request.quality_mode = request.quality_mode or "high"
+            native_request.capture_system_audio = request.system_audio
+            native_request.capture_microphone = request.microphone
+        native_request.microphone_id = request.microphone_id
+        if hasattr(native_request, "camera_id"):
+            native_request.camera_id = request.camera_id
+            native_request.camera_width = request.camera_width
+            native_request.camera_height = request.camera_height
+            native_request.camera_fps = request.camera_fps
         if not self._engine.start(native_request):
-            raise RuntimeError("native capture engine rejected the request")
+            detail = self._engine.last_error() if hasattr(self._engine, "last_error") else "native capture engine rejected the request"
+            raise RuntimeError(detail or "native capture engine rejected the request")
         self._request = request
         self._started_ns = time.perf_counter_ns()
         return {"backend": "capture_engine", "width": request.width, "height": request.height, "fps": request.fps}
@@ -131,25 +153,28 @@ class NativeCaptureAdapter:
         self._request = None
         return Project(
             duration_us=final_duration,
-            media=[{"id": "screen-1", "kind": "screen", "path": str(request.output_dir / "screen.mp4")}],
+            media=[{"id": "screen-1", "kind": "screen", "path": str(request.output_file or request.output_dir / "screen.mp4")}],
             cursor=samples,
             clips=[],
         )
 
 
 def create_engine(request: CaptureRequest | None = None) -> Any:
-    if request is not None and request.source_kind in {"screen", "monitor", "window"}:
-        from .screen_capture import FFmpegScreenCaptureEngine
-
-        return FFmpegScreenCaptureEngine()
     try:
         from . import capture_engine  # type: ignore
-
+        if request is not None and request.source_kind in {"screen", "monitor", "window"}:
+            if not hasattr(capture_engine, "enumerate_sources_json"):
+                raise RuntimeError("The native capture module is outdated. Rebuild it with the Windows WGC backend.")
+            return NativeCaptureAdapter(capture_engine)
         return NativeCaptureAdapter(capture_engine)
     except ImportError:
         try:
             import capture_engine  # type: ignore
-
+            if request is not None and request.source_kind in {"screen", "monitor", "window"}:
+                if not hasattr(capture_engine, "enumerate_sources_json"):
+                    raise RuntimeError("The native capture module is outdated. Rebuild it with the Windows WGC backend.")
             return NativeCaptureAdapter(capture_engine)
         except ImportError:
+            if request is not None and request.source_kind in {"screen", "monitor", "window"}:
+                raise RuntimeError("Native Windows capture is unavailable. Build capture_engine.pyd before recording.")
             return SyntheticCaptureEngine()

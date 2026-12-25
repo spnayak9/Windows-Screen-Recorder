@@ -12,6 +12,7 @@ from typing import Any
 
 from .media_tools import resolve_media_tool
 from .models import CursorSample, Project
+from .native_media import enumerate_sources as enumerate_native_sources, native_available
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +34,22 @@ class WindowTarget:
 
 
 def enumerate_monitors() -> list[MonitorTarget]:
+    if native_available():
+        payload = enumerate_native_sources()
+        displays = payload.get("displays", [])
+        if displays:
+            return [
+                MonitorTarget(
+                    int(item.get("index", index)),
+                    str(item.get("name", f"Display {index + 1}")),
+                    int(item.get("left", 0)),
+                    int(item.get("top", 0)),
+                    int(item.get("width", 0)),
+                    int(item.get("height", 0)),
+                    bool(item.get("primary", False)),
+                )
+                for index, item in enumerate(displays)
+            ]
     if not hasattr(ctypes, "windll"):
         return [MonitorTarget(0, "Display", 0, 0, 1280, 720, True)]
     user32 = ctypes.windll.user32
@@ -59,6 +76,13 @@ def enumerate_monitors() -> list[MonitorTarget]:
 
 
 def enumerate_windows() -> list[WindowTarget]:
+    if native_available():
+        payload = enumerate_native_sources()
+        return [
+            WindowTarget(index, str(item.get("title", "")))
+            for index, item in enumerate(payload.get("windows", []))
+            if str(item.get("title", "")).strip()
+        ]
     if not hasattr(ctypes, "windll"):
         return []
     user32 = ctypes.windll.user32

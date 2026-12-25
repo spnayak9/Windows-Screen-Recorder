@@ -8,6 +8,7 @@ from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QCursor, QFont
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -34,6 +35,7 @@ from .export import export_project
 from .models import CameraRegion, Clip, CursorSample, Project
 from .preview import PreviewWidget
 from .render_plan import write_render_plan
+from .native_media import enumerate_encoders, enumerate_sources
 from .screen_capture import enumerate_monitors, enumerate_windows
 from .timeline import TimelineModel
 
@@ -146,24 +148,58 @@ class ScreenStudioWindow(QMainWindow):
         zoom_form.addRow(self.trim_button)
 
         self.source_combo = QComboBox()
-        self.source_combo.addItem("Entire desktop", "screen")
+        self.source_combo.addItem("Display", "monitor")
         self.source_combo.addItem("Window", "window")
         self.source_combo.currentIndexChanged.connect(self._refresh_capture_targets)
         self.capture_target = QComboBox()
         refresh_targets = QPushButton("Refresh targets")
         refresh_targets.clicked.connect(self._refresh_capture_targets)
         self.codec_combo = QComboBox()
-        self.codec_combo.addItem("Software H.264", "libx264")
-        self.codec_combo.addItem("Software H.264 high quality", "libx264_hq")
-        self.codec_combo.addItem("NVIDIA NVENC", "h264_nvenc")
-        self.codec_combo.addItem("Intel Quick Sync", "h264_qsv")
-        self.codec_combo.addItem("AMD AMF", "h264_amf")
+        self.codec_combo.addItem("Native H.264 — automatic hardware", "native_h264_auto")
+        self.codec_combo.addItem("Native H.264 — software", "native_h264_software")
+        self.codec_combo.addItem("Native H.264 — maximum quality", "native_h264_auto_max")
+        try:
+            discovered = enumerate_encoders()
+        except (ImportError, OSError, RuntimeError, ValueError):
+            discovered = []
+        for encoder in discovered:
+            name = str(encoder.get("name", "")).strip()
+            if name:
+                self.codec_combo.addItem(f"Detected Media Foundation: {name}", "native_h264_auto")
+        self.quality_combo = QComboBox()
+        self.quality_combo.addItem("High quality", "high")
+        self.quality_combo.addItem("Maximum quality", "maximum")
         capture_group = QGroupBox("Capture source")
         capture_form = QFormLayout(capture_group)
         capture_form.addRow("Source", self.source_combo)
         capture_form.addRow("Target", self.capture_target)
         capture_form.addRow(refresh_targets)
         capture_form.addRow("Encoder", self.codec_combo)
+        capture_form.addRow("Quality", self.quality_combo)
+
+        self.camera_combo = QComboBox()
+        self.camera_mode_combo = QComboBox()
+        self.camera_combo.currentIndexChanged.connect(self._refresh_camera_modes)
+        self.microphone_combo = QComboBox()
+        self.system_audio_checkbox = QCheckBox("System audio track (native WASAPI, next)")
+        self.microphone_checkbox = QCheckBox("Microphone track (native WASAPI, next)")
+        self.system_audio_checkbox.setEnabled(False)
+        self.microphone_checkbox.setEnabled(False)
+        self.system_audio_checkbox.setToolTip("Native endpoint discovery is active; audio stream muxing is the next backend milestone.")
+        self.microphone_checkbox.setToolTip("Native endpoint discovery is active; audio stream muxing is the next backend milestone.")
+        self.device_status_label = QLabel()
+        self.device_status_label.setWordWrap(True)
+        refresh_devices = QPushButton("Refresh native devices")
+        refresh_devices.clicked.connect(self._refresh_capture_devices)
+        devices_group = QGroupBox("Native device discovery (tracks next)")
+        devices_form = QFormLayout(devices_group)
+        devices_form.addRow("Camera", self.camera_combo)
+        devices_form.addRow("Camera mode", self.camera_mode_combo)
+        devices_form.addRow("Microphone", self.microphone_combo)
+        devices_form.addRow(self.system_audio_checkbox)
+        devices_form.addRow(self.microphone_checkbox)
+        devices_form.addRow(refresh_devices)
+        devices_form.addRow(self.device_status_label)
 
         right = QWidget()
         right_layout = QVBoxLayout(right)
@@ -173,6 +209,7 @@ class ScreenStudioWindow(QMainWindow):
         right_layout.addWidget(self.zoom_list)
         right_layout.addWidget(zoom_group)
         right_layout.addWidget(capture_group)
+        right_layout.addWidget(devices_group)
         right_layout.addStretch(1)
 
         top = QSplitter(Qt.Orientation.Horizontal)
@@ -220,6 +257,7 @@ class ScreenStudioWindow(QMainWindow):
         self.timer.setInterval(33)
         self.timer.timeout.connect(self._tick)
         self._refresh_capture_targets()
+        self._refresh_capture_devices()
 
     def _build_menu(self) -> None:
         file_menu = self.menuBar().addMenu("File")
@@ -265,15 +303,60 @@ class ScreenStudioWindow(QMainWindow):
             if not windows:
                 self.capture_target.addItem("No visible windows found", "")
         else:
-            self.capture_target.addItem("All displays", -1)
             for monitor in enumerate_monitors():
                 label = f"{monitor.name} ({monitor.width}x{monitor.height})"
                 self.capture_target.addItem(label, monitor.index)
+            if self.capture_target.count() == 0:
+                self.capture_target.addItem("Primary display", 0)
             if previous is not None:
                 index = self.capture_target.findData(previous)
                 if index >= 0:
                     self.capture_target.setCurrentIndex(index)
         self.capture_target.blockSignals(False)
+
+    def _refresh_capture_devices(self) -> None:
+        try:
+            sources = enumerate_sources()
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            self.device_status_label.setText(f"Native discovery unavailable: {exc}")
+            return
+        self.camera_combo.blockSignals(True)
+        self.camera_combo.clear()
+        self.camera_combo.addItem("Screen only", "")
+        for camera in sources.get("cameras", []):
+            name = str(camera.get("name", "Unknown camera"))
+            self.camera_combo.addItem(name, camera)
+        self.camera_combo.blockSignals(False)
+        self.microphone_combo.clear()
+        self.microphone_combo.addItem("No microphone", "")
+        for microphone in sources.get("audio", []):
+            label = str(microphone.get("name", "Unknown microphone"))
+            if not microphone.get("available", False):
+                label += " (unavailable)"
+            self.microphone_combo.addItem(label, microphone.get("device_id", ""))
+        self._refresh_camera_modes()
+        self.device_status_label.setText(
+            f"Native inventory: {len(sources.get('cameras', []))} cameras, "
+            f"{len(sources.get('audio', []))} audio endpoints."
+        )
+
+    def _refresh_camera_modes(self) -> None:
+        if not hasattr(self, "camera_mode_combo"):
+            return
+        camera = self.camera_combo.currentData()
+        self.camera_mode_combo.clear()
+        if not isinstance(camera, dict):
+            self.camera_mode_combo.addItem("Not selected", (0, 0, 0))
+            return
+        capabilities = list(camera.get("capabilities", []))
+        for capability in capabilities:
+            width = int(capability.get("width", 0))
+            height = int(capability.get("height", 0))
+            fps = float(capability.get("fps", 0))
+            label = f"{width}×{height} @ {fps:g} fps ({capability.get('format', 'unknown')})"
+            self.camera_mode_combo.addItem(label, (width, height, round(fps)))
+        if not capabilities:
+            self.camera_mode_combo.addItem("No advertised modes", (0, 0, 0))
 
     def _set_time(self, time_us: int) -> None:
         time_us = min(max(0, int(time_us)), max(0, self.project.duration_us))
@@ -347,11 +430,13 @@ class ScreenStudioWindow(QMainWindow):
 
     def _start_capture(self) -> None:
         capture_dir = Path.cwd() / "build" / "captures" / datetime.now().strftime("session-%Y%m%d-%H%M%S")
-        source_kind = str(self.source_combo.currentData() or "screen")
+        source_kind = str(self.source_combo.currentData() or "monitor")
         target = self.capture_target.currentData()
-        monitor_index = int(target) if source_kind == "screen" and target is not None else -1
+        monitor_index = int(target) if source_kind == "monitor" and target is not None else -1
         window_title = str(target or "") if source_kind == "window" else ""
-        output_file = capture_dir / "screen.mkv"
+        output_file = capture_dir / "screen.mp4"
+        camera = self.camera_combo.currentData()
+        camera_mode = self.camera_mode_combo.currentData() or (0, 0, 0)
         self.capture_request = CaptureRequest(
             capture_dir,
             source_kind=source_kind,
@@ -360,8 +445,17 @@ class ScreenStudioWindow(QMainWindow):
             fps=60,
             monitor_index=monitor_index,
             window_title=window_title,
-            video_codec=str(self.codec_combo.currentData() or "libx264"),
+            video_codec="native_h264",
             output_file=output_file,
+            encoder_name=str(self.codec_combo.currentData() or "native_h264_auto"),
+            quality_mode=str(self.quality_combo.currentData() or "high"),
+            system_audio=self.system_audio_checkbox.isChecked(),
+            microphone=self.microphone_checkbox.isChecked(),
+            microphone_id=str(self.microphone_combo.currentData() or ""),
+            camera_id=str(camera.get("device_id", "")) if isinstance(camera, dict) else "",
+            camera_width=int(camera_mode[0]),
+            camera_height=int(camera_mode[1]),
+            camera_fps=int(camera_mode[2]),
         )
         self.capture_engine = create_engine(self.capture_request)
         try:
@@ -440,11 +534,11 @@ class ScreenStudioWindow(QMainWindow):
         if not filename:
             return
         try:
-            result = export_project(self.project, filename)
-            if result.backend == "ffmpeg":
+            result = export_project(self.project, filename, run_ffmpeg=False)
+            if result.backend in {"native-copy", "ffmpeg"}:
                 self.statusBar().showMessage(f"Exported {result.output_path}")
             else:
-                self.statusBar().showMessage(f"FFmpeg unavailable; wrote {result.render_plan_path}")
+                self.statusBar().showMessage(f"No playable source; wrote {result.render_plan_path}")
         except Exception as exc:  # noqa: BLE001 - surface export errors in UI
             QMessageBox.critical(self, "Export failed", str(exc))
 

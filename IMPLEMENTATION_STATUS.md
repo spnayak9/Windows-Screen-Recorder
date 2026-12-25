@@ -3,19 +3,29 @@
 ## Working now
 
 - Python project model with versioned JSON persistence and atomic replacement.
-- Cursor telemetry normalization and deterministic damped-spring smoothing.
-- Explicit-click auto-zoom grouping with camera focus clamping.
+- Cursor telemetry normalization and an analytic damped-spring smoothing model
+  with bounded time steps.
+- Explicit-click auto-zoom grouping with Recordly-derived lead-in, delay,
+  click-cluster, strongest-focus, and exit timing behavior.
 - Primary clip timeline with source-time mapping, split, trim, undo, and redo.
 - Shared JSON render-plan generation for preview/export orchestration.
 - Synthetic capture fallback that writes a session manifest and cursor telemetry.
 - PySide6 editor UI with preview, project open/save, capture controls, timeline split/trim, auto-zoom, and export-plan actions, plus a Tkinter development fallback.
 - Headless `--demo` and `--export-plan` CLI commands.
-- 23 Python unit tests and a PowerShell check script.
+- 26 Python unit tests and a PowerShell check script.
 - C++20 native session/telemetry core with standalone CTest target.
 - Visual Studio x64 Debug and Release builds verified; `screen_studio\capture_engine.cp313-win_amd64.pyd` loads through `NativeCaptureAdapter`.
 - Native adapter round-trip and offscreen UI capture-cycle tests pass.
-- Real full-desktop and visible-window capture through FFmpeg `gdigrab`, with cursor drawing disabled, monitor/window enumeration, and software/NVENC/QSV/AMF encoder options.
-- FFmpeg export from a captured MKV to MP4, with actionable missing-source and encoder diagnostics.
+- Real display and visible-window capture through native Windows Graphics Capture
+  and D3D11, with `IsCursorCaptureEnabled(false)`, a bounded frame queue, and
+  Media Foundation H.264 output.
+- Native low-level mouse hook telemetry with QPC timestamps in
+  `cursor_events.bin`; the editor also stores normalized click/move telemetry.
+- Native Media Foundation camera enumeration (stable symbolic links and media
+  modes), WASAPI/MMDevice audio endpoint enumeration, and Media Foundation
+  encoder inventory exposed to the PySide6 UI.
+- FFmpeg-free MP4 stream-copy export for an unchanged native recording. The
+  older FFmpeg export command remains opt-in for compatibility.
 
 ## Remaining native media work
 
@@ -26,9 +36,9 @@ The project virtual environment contains CMake, Ninja, pybind11, PySide6, and py
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
-The remaining production media work is a native WGC/D3D11 frame-acquisition
-backend, WASAPI system/microphone tracks, low-level global input hooks, and
-frame-level compositing of smoothed cursor sprites and zoom transforms. The
-current `gdigrab` backend is the working legacy path and intentionally keeps
-cursor telemetry separate from the captured pixels; the Python model and UI
-are ready for the native media backends.
+The remaining production media work is native WASAPI system/microphone tracks
+and camera stream muxing into the Media Foundation container, plus a native
+frame compositor for smoothed cursor sprites, background/padding, and zoom
+transforms. The native capture/session boundary and device capability contracts
+are in place; transformed exports currently produce a render plan rather than
+claiming that the visual effects were baked into the MP4.

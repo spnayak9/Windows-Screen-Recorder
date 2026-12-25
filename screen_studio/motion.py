@@ -14,14 +14,58 @@ class Spring1D:
     damping: float = 2.0 * math.sqrt(180.0)
     mass: float = 1.0
 
+    def _advance(self, target: float, dt: float) -> None:
+        """Advance the damped oscillator analytically for one bounded step.
+
+        This avoids frame-rate-dependent overshoot from an explicit Euler loop.
+        The state is the displacement and velocity relative to the target, so
+        changing the target does not require rebuilding the spring.
+        """
+        mass = max(1e-9, float(self.mass))
+        omega = math.sqrt(max(1e-9, float(self.stiffness)) / mass)
+        damping_ratio = float(self.damping) / (2.0 * math.sqrt(max(1e-9, float(self.stiffness) * mass)))
+        displacement = self.value - target
+        velocity = self.velocity
+        if damping_ratio < 1.0 - 1e-6:
+            damped = omega * math.sqrt(max(0.0, 1.0 - damping_ratio * damping_ratio))
+            envelope = math.exp(-damping_ratio * omega * dt)
+            cosine = math.cos(damped * dt)
+            sine = math.sin(damped * dt)
+            coefficient = (velocity + damping_ratio * omega * displacement) / max(1e-9, damped)
+            next_displacement = envelope * (displacement * cosine + coefficient * sine)
+            next_velocity = envelope * (
+                velocity * (cosine - damping_ratio * omega * sine)
+                - displacement * (omega * omega / max(1e-9, damped)) * sine
+            )
+        elif abs(damping_ratio - 1.0) <= 1e-6:
+            envelope = math.exp(-omega * dt)
+            next_displacement = envelope * (displacement + (velocity + omega * displacement) * dt)
+            next_velocity = envelope * (velocity - omega * (velocity + omega * displacement) * dt)
+        else:
+            root = math.sqrt(max(0.0, damping_ratio * damping_ratio - 1.0))
+            first = -omega * (damping_ratio - root)
+            second = -omega * (damping_ratio + root)
+            coefficient_first = (velocity - second * displacement) / max(1e-9, first - second)
+            coefficient_second = displacement - coefficient_first
+            first_term = coefficient_first * math.exp(first * dt)
+            second_term = coefficient_second * math.exp(second * dt)
+            next_displacement = first_term + second_term
+            next_velocity = first * first_term + second * second_term
+        next_value = target + next_displacement
+        # A non-oscillating spring must not cross the target due to numerical
+        # noise; this is also the stable behavior expected by the preview.
+        if damping_ratio >= 1.0 and (self.value - target) * (next_value - target) < 0:
+            next_value, next_velocity = target, 0.0
+        self.value, self.velocity = next_value, next_velocity
+
     def step(self, target: float, delta_ms: float) -> float:
-        dt = min(0.08, max(0.001, float(delta_ms) / 1000.0))
-        steps = max(1, math.ceil(float(delta_ms) / 80.0))
-        sub_dt = dt / steps
+        remaining = max(0.0, float(delta_ms) / 1000.0)
+        if remaining <= 0.0:
+            return self.value
+        steps = max(1, math.ceil(remaining / 0.08))
+        sub_dt = remaining / steps
         for _ in range(steps):
-            acceleration = (self.stiffness * (target - self.value) - self.damping * self.velocity) / self.mass
-            self.velocity += acceleration * sub_dt
-            self.value += self.velocity * sub_dt
+            self._advance(target, sub_dt)
         if abs(target - self.value) < 0.0005 and abs(self.velocity) < 0.01:
             self.value, self.velocity = target, 0.0
         return self.value

@@ -5,9 +5,32 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_library(studio_native_core STATIC native/src/core.cpp)
+set(STUDIO_NATIVE_SOURCES
+  native/src/core.cpp
+  native/src/native_media.cpp
+)
+add_library(studio_native_core STATIC ${STUDIO_NATIVE_SOURCES})
 target_include_directories(studio_native_core PUBLIC native/include)
 target_compile_features(studio_native_core PUBLIC cxx_std_20)
+
+if(WIN32)
+  find_path(STUDIO_CPPWINRT_INCLUDE_DIR
+    NAMES winrt/base.h
+    PATHS
+      "$ENV{WindowsSdkDir}Include/$ENV{WindowsSDKVersion}/cppwinrt"
+      "$ENV{WindowsSdkDir}Include/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/cppwinrt"
+      "C:/Program Files (x86)/Windows Kits/10/Include/10.0.26100.0/cppwinrt"
+  )
+  if(STUDIO_CPPWINRT_INCLUDE_DIR)
+    target_include_directories(studio_native_core PRIVATE "${STUDIO_CPPWINRT_INCLUDE_DIR}")
+  else()
+    message(FATAL_ERROR "C++/WinRT headers were not found; install the Windows SDK C++/WinRT component.")
+  endif()
+  target_compile_definitions(studio_native_core PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_link_libraries(studio_native_core PRIVATE
+    d3d11 dxgi windowsapp mfplat mf mfreadwrite mfuuid ole32 propsys uuid
+  )
+endif()
 
 if(MSVC)
   target_compile_options(studio_native_core PRIVATE /W4 /permissive-)

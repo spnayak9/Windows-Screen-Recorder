@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import shutil
 import subprocess
 
 from .media_tools import MediaToolNotFoundError, resolve_media_tool
@@ -49,7 +50,7 @@ def build_ffmpeg_command(project: Project, output_path: str | Path, ffmpeg: str 
     return command
 
 
-def export_project(project: Project, output_path: str | Path, *, run_ffmpeg: bool = True) -> ExportResult:
+def export_project(project: Project, output_path: str | Path, *, run_ffmpeg: bool = False) -> ExportResult:
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     plan_path = output.with_suffix(output.suffix + ".render-plan.json")
@@ -74,6 +75,16 @@ def export_project(project: Project, output_path: str | Path, *, run_ffmpeg: boo
             raise RuntimeError(f"FFmpeg export failed with code {completed.returncode}.\n{detail}")
         return ExportResult(output, plan_path, "ffmpeg", command)
 
-    # The render plan is the honest artifact when no decoder/encoder is
-    # installed or the project still points at the deterministic demo source.
+    source = next((item.get("path") for item in project.media if item.get("kind") == "screen"), None)
+    if source and not str(source).startswith("synthetic://"):
+        source_path = Path(source)
+        if not source_path.is_file():
+            raise FileNotFoundError(f"The recorded screen file does not exist: {source_path}")
+        if source_path.suffix.lower() != output.suffix.lower():
+            raise RuntimeError("Native export currently supports lossless MP4 stream copy only; choose an MP4 output or explicitly enable the legacy FFmpeg exporter.")
+        shutil.copyfile(source_path, output)
+        return ExportResult(output, plan_path, "native-copy", ())
+
+    # Synthetic/demo projects have no playable source. Keep the render plan as
+    # the truthful artifact rather than manufacturing an invalid video file.
     return ExportResult(output, plan_path, "render-plan", ())

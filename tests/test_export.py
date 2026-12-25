@@ -25,6 +25,18 @@ class ExportTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             build_ffmpeg_command(project, Path("export.mp4"))
 
+    def test_native_mp4_stream_copy_does_not_require_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "capture.mp4"
+            source.write_bytes(b"native-mp4-placeholder")
+            project = demo_project()
+            project.media = [{"id": "screen-1", "kind": "screen", "path": str(source)}]
+            output = root / "export.mp4"
+            result = export_project(project, output)
+            self.assertEqual(result.backend, "native-copy")
+            self.assertEqual(output.read_bytes(), source.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()
