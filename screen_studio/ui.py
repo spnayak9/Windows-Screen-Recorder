@@ -4,15 +4,16 @@ from datetime import datetime
 from pathlib import Path
 import time
 
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QCursor, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QFileDialog,
+    QFrame,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
-    QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
@@ -20,7 +21,9 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSlider,
+    QSizePolicy,
     QSpinBox,
     QDoubleSpinBox,
     QSplitter,
@@ -35,9 +38,23 @@ from .export import export_project
 from .models import CameraRegion, Clip, CursorSample, Project
 from .preview import PreviewWidget
 from .render_plan import write_render_plan
-from .native_media import enumerate_encoders, enumerate_sources
+from .native_media import enumerate_sources
 from .screen_capture import enumerate_monitors, enumerate_windows
 from .timeline import TimelineModel
+
+
+class DeviceDiscoveryWorker(QObject):
+    """Run native Media Foundation/WASAPI enumeration away from the UI thread."""
+
+    finished = Signal(object)
+    failed = Signal(str)
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            self.finished.emit(enumerate_sources())
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            self.failed.emit(str(exc))
 
 
 class TimelineWidget(QWidget):
@@ -112,16 +129,22 @@ class ScreenStudioWindow(QMainWindow):
         self.capture_request: CaptureRequest | None = None
         self.capture_started_ns = 0
         self.playing = False
+        self._discovery_thread: QThread | None = None
+        self._discovery_worker: DeviceDiscoveryWorker | None = None
+        self._discovered_sources: dict[str, list[dict]] = {}
         self._build_ui()
         self._refresh_ui()
 
     def _build_ui(self) -> None:
         self.setWindowTitle("Screen Studio")
-        self.resize(1180, 760)
+        self.setMinimumSize(900, 650)
+        self.resize(1280, 800)
         self.setStatusBar(QStatusBar(self))
         self._build_menu()
 
         self.preview = PreviewWidget()
+        self.preview.setMinimumSize(320, 220)
+        self.preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.preview.clicked.connect(self._preview_clicked)
         self.timeline_view = TimelineWidget()
         self.timeline_view.playheadChanged.connect(self._set_time)
@@ -132,7 +155,8 @@ class ScreenStudioWindow(QMainWindow):
         self.info_label = QLabel()
         self.info_label.setWordWrap(True)
         self.zoom_list = QListWidget()
-        self.zoom_list.setMinimumHeight(150)
+        self.zoom_list.setMinimumHeight(100)
+        self.zoom_list.setMaximumHeight(180)
         self.zoom_scale = QDoubleSpinBox()
         self.zoom_scale.setRange(1.0, 4.0)
         self.zoom_scale.setSingleStep(0.1)
@@ -152,20 +176,13 @@ class ScreenStudioWindow(QMainWindow):
         self.source_combo.addItem("Window", "window")
         self.source_combo.currentIndexChanged.connect(self._refresh_capture_targets)
         self.capture_target = QComboBox()
+        self.capture_target.addItem("Primary display (automatic)", 0)
         refresh_targets = QPushButton("Refresh targets")
         refresh_targets.clicked.connect(self._refresh_capture_targets)
         self.codec_combo = QComboBox()
         self.codec_combo.addItem("Native H.264 — automatic hardware", "native_h264_auto")
         self.codec_combo.addItem("Native H.264 — software", "native_h264_software")
         self.codec_combo.addItem("Native H.264 — maximum quality", "native_h264_auto_max")
-        try:
-            discovered = enumerate_encoders()
-        except (ImportError, OSError, RuntimeError, ValueError):
-            discovered = []
-        for encoder in discovered:
-            name = str(encoder.get("name", "")).strip()
-            if name:
-                self.codec_combo.addItem(f"Detected Media Foundation: {name}", "native_h264_auto")
         self.quality_combo = QComboBox()
         self.quality_combo.addItem("High quality", "high")
         self.quality_combo.addItem("Maximum quality", "maximum")
@@ -189,6 +206,9 @@ class ScreenStudioWindow(QMainWindow):
         self.microphone_checkbox.setToolTip("Native endpoint discovery is active; audio stream muxing is the next backend milestone.")
         self.device_status_label = QLabel()
         self.device_status_label.setWordWrap(True)
+        self.camera_combo.addItem("Discovering cameras…", None)
+        self.camera_mode_combo.addItem("Waiting for camera inventory", (0, 0, 0))
+        self.microphone_combo.addItem("Discovering microphones…", None)
         refresh_devices = QPushButton("Refresh native devices")
         refresh_devices.clicked.connect(self._refresh_capture_devices)
         devices_group = QGroupBox("Native device discovery (tracks next)")
@@ -201,8 +221,16 @@ class ScreenStudioWindow(QMainWindow):
         devices_form.addRow(refresh_devices)
         devices_form.addRow(self.device_status_label)
 
+        for form in (zoom_form, capture_form, devices_form):
+            form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+            form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
         right = QWidget()
+        right.setMinimumWidth(360)
+        right.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(8, 8, 8, 8)
+        right_layout.setSpacing(8)
         right_layout.addWidget(QLabel("Project"))
         right_layout.addWidget(self.info_label)
         right_layout.addWidget(QLabel("Camera regions"))
@@ -212,13 +240,25 @@ class ScreenStudioWindow(QMainWindow):
         right_layout.addWidget(devices_group)
         right_layout.addStretch(1)
 
+        inspector_scroll = QScrollArea()
+        inspector_scroll.setMinimumWidth(380)
+        inspector_scroll.setWidgetResizable(True)
+        inspector_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        inspector_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inspector_scroll.setWidget(right)
+
         top = QSplitter(Qt.Orientation.Horizontal)
         top.addWidget(self.preview)
-        top.addWidget(right)
-        top.setStretchFactor(0, 4)
-        top.setStretchFactor(1, 1)
+        top.addWidget(inspector_scroll)
+        top.setChildrenCollapsible(False)
+        top.setStretchFactor(0, 1)
+        top.setStretchFactor(1, 0)
+        top.setSizes([760, 420])
 
-        controls = QHBoxLayout()
+        controls = QGridLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setHorizontalSpacing(6)
+        controls.setVerticalSpacing(6)
         self.new_button = QPushButton("New")
         self.open_button = QPushButton("Open")
         self.save_button = QPushButton("Save")
@@ -237,17 +277,26 @@ class ScreenStudioWindow(QMainWindow):
         self.export_button.clicked.connect(self._export_plan)
         self.media_export_button.clicked.connect(self._export_media)
         self.play_button.clicked.connect(self._toggle_play)
-        for button in (self.new_button, self.open_button, self.save_button, self.capture_button, self.stop_button, self.auto_zoom_button, self.export_button, self.media_export_button, self.play_button):
-            controls.addWidget(button)
+        buttons = (self.new_button, self.open_button, self.save_button, self.capture_button, self.stop_button,
+                   self.auto_zoom_button, self.export_button, self.media_export_button, self.play_button)
+        for index, button in enumerate(buttons):
+            button.setMinimumHeight(30)
+            controls.addWidget(button, index // 5, index % 5)
+        for column in range(5):
+            controls.setColumnStretch(column, 1)
 
         timeline_box = QWidget()
         timeline_layout = QVBoxLayout(timeline_box)
         timeline_layout.setContentsMargins(0, 0, 0, 0)
         timeline_layout.addWidget(self.timeline_view)
+        self.time_slider.setMinimumHeight(24)
         timeline_layout.addWidget(self.time_slider)
+        timeline_box.setMinimumHeight(165)
 
         root = QWidget()
         root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(8, 8, 8, 8)
+        root_layout.setSpacing(8)
         root_layout.addWidget(top, 1)
         root_layout.addLayout(controls)
         root_layout.addWidget(timeline_box)
@@ -256,8 +305,7 @@ class ScreenStudioWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.setInterval(33)
         self.timer.timeout.connect(self._tick)
-        self._refresh_capture_targets()
-        self._refresh_capture_devices()
+        self.device_status_label.setText("Ready. Refresh native devices when you need camera or audio inventory.")
 
     def _build_menu(self) -> None:
         file_menu = self.menuBar().addMenu("File")
@@ -296,30 +344,76 @@ class ScreenStudioWindow(QMainWindow):
         previous = self.capture_target.currentData()
         self.capture_target.blockSignals(True)
         self.capture_target.clear()
-        if self.source_combo.currentData() == "window":
-            windows = enumerate_windows()
-            for window in windows:
-                self.capture_target.addItem(window.title, window.title)
-            if not windows:
-                self.capture_target.addItem("No visible windows found", "")
+        cached_sources = self._discovered_sources
+        if cached_sources:
+            self._populate_capture_targets(cached_sources, previous)
         else:
-            for monitor in enumerate_monitors():
-                label = f"{monitor.name} ({monitor.width}x{monitor.height})"
-                self.capture_target.addItem(label, monitor.index)
-            if self.capture_target.count() == 0:
-                self.capture_target.addItem("Primary display", 0)
-            if previous is not None:
-                index = self.capture_target.findData(previous)
-                if index >= 0:
-                    self.capture_target.setCurrentIndex(index)
+            if self.source_combo.currentData() == "window":
+                self.capture_target.addItem("Click Refresh targets to list windows", "")
+            else:
+                self.capture_target.addItem("Primary display (automatic)", 0)
         self.capture_target.blockSignals(False)
 
+    def _populate_capture_targets(self, sources: dict[str, list[dict]], previous: object = None) -> None:
+        if self.source_combo.currentData() == "window":
+            windows = sources.get("windows", [])
+            for window in windows:
+                title = str(window.get("title", "")).strip()
+                if title:
+                    self.capture_target.addItem(title, title)
+            if self.capture_target.count() == 0:
+                self.capture_target.addItem("No visible windows found", "")
+        else:
+            displays = sources.get("displays", [])
+            for index, monitor in enumerate(displays):
+                monitor_index = int(monitor.get("index", index))
+                name = str(monitor.get("name", f"Display {index + 1}"))
+                width = int(monitor.get("width", 0))
+                height = int(monitor.get("height", 0))
+                self.capture_target.addItem(f"{name} ({width}x{height})", monitor_index)
+            if self.capture_target.count() == 0:
+                self.capture_target.addItem("Primary display", 0)
+        if previous is not None:
+            index = self.capture_target.findData(previous)
+            if index >= 0:
+                self.capture_target.setCurrentIndex(index)
+
     def _refresh_capture_devices(self) -> None:
-        try:
-            sources = enumerate_sources()
-        except (ImportError, OSError, RuntimeError, ValueError) as exc:
-            self.device_status_label.setText(f"Native discovery unavailable: {exc}")
+        thread = self._discovery_thread
+        if thread is not None:
+            if thread.isRunning():
+                self.device_status_label.setText("Native device discovery is already running…")
+                return
+            self._discovery_thread = None
+            self._discovery_worker = None
+
+        self.device_status_label.setText("Discovering displays, windows, cameras, and audio endpoints…")
+        self._discovery_thread = QThread(self)
+        self._discovery_worker = DeviceDiscoveryWorker()
+        self._discovery_worker.moveToThread(self._discovery_thread)
+        self._discovery_thread.started.connect(self._discovery_worker.run)
+        self._discovery_worker.finished.connect(self._on_devices_discovered)
+        self._discovery_worker.failed.connect(self._on_device_discovery_failed)
+        self._discovery_worker.finished.connect(self._discovery_thread.quit)
+        self._discovery_worker.failed.connect(self._discovery_thread.quit)
+        self._discovery_thread.finished.connect(self._discovery_worker.deleteLater)
+        self._discovery_thread.finished.connect(self._on_discovery_thread_finished)
+        self._discovery_thread.start()
+
+    @Slot(object)
+    def _on_devices_discovered(self, sources: object) -> None:
+        if not isinstance(sources, dict):
             return
+        self._discovered_sources = {
+            "displays": list(sources.get("displays", [])),
+            "windows": list(sources.get("windows", [])),
+            "cameras": list(sources.get("cameras", [])),
+            "audio": list(sources.get("audio", [])),
+        }
+        self._apply_capture_devices(self._discovered_sources)
+        self._refresh_capture_targets()
+
+    def _apply_capture_devices(self, sources: dict[str, list[dict]]) -> None:
         self.camera_combo.blockSignals(True)
         self.camera_combo.clear()
         self.camera_combo.addItem("Screen only", "")
@@ -339,6 +433,42 @@ class ScreenStudioWindow(QMainWindow):
             f"Native inventory: {len(sources.get('cameras', []))} cameras, "
             f"{len(sources.get('audio', []))} audio endpoints."
         )
+
+    @Slot(str)
+    def _on_device_discovery_failed(self, error: str) -> None:
+        self._discovered_sources = {}
+        self.camera_combo.blockSignals(True)
+        self.camera_combo.clear()
+        self.camera_combo.addItem("Screen only", "")
+        self.camera_combo.blockSignals(False)
+        self._refresh_camera_modes()
+        self.microphone_combo.clear()
+        self.microphone_combo.addItem("No microphone", "")
+        self.device_status_label.setText(f"Native discovery unavailable: {error}")
+        try:
+            self._discovered_sources = {
+                "displays": [
+                    {
+                        "index": monitor.index,
+                        "name": monitor.name,
+                        "width": monitor.width,
+                        "height": monitor.height,
+                    }
+                    for monitor in enumerate_monitors()
+                ],
+                "windows": [{"title": window.title} for window in enumerate_windows()],
+            }
+        except (OSError, RuntimeError, ValueError):
+            self._discovered_sources = {}
+        self._refresh_capture_targets()
+
+    @Slot()
+    def _on_discovery_thread_finished(self) -> None:
+        thread = self._discovery_thread
+        if thread is not None and not thread.isRunning():
+            thread.deleteLater()
+            self._discovery_thread = None
+            self._discovery_worker = None
 
     def _refresh_camera_modes(self) -> None:
         if not hasattr(self, "camera_mode_combo"):
@@ -545,4 +675,7 @@ class ScreenStudioWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         if self.capture_engine is not None:
             self._stop_capture()
+        if self._discovery_thread is not None and self._discovery_thread.isRunning():
+            self._discovery_thread.quit()
+            self._discovery_thread.wait(2000)
         event.accept()

@@ -56,6 +56,11 @@ PYBIND11_MODULE(capture_engine, module) {
         .def("state", &CaptureEngine::state)
         .def("stats", &CaptureEngine::stats)
         .def("last_error", &CaptureEngine::last_error);
-    module.def("enumerate_sources_json", &enumerate_native_sources_json);
-    module.def("enumerate_encoders_json", &enumerate_native_encoders_json);
+    // Device and encoder enumeration can query several native drivers. Release
+    // Python's GIL so a PySide UI thread remains responsive while a worker runs
+    // these native calls.
+    module.def("enumerate_sources_json", &enumerate_native_sources_json,
+        py::call_guard<py::gil_scoped_release>());
+    module.def("enumerate_encoders_json", &enumerate_native_encoders_json,
+        py::call_guard<py::gil_scoped_release>());
 }
