@@ -25,13 +25,40 @@ def find_ffmpeg() -> str | None:
         return None
 
 
-def build_ffmpeg_command(project: Project, output_path: str | Path, ffmpeg: str = "ffmpeg") -> list[str]:
-    """Build a conservative identity export command for a real source asset.
+def _camera_filter(project: Project) -> str | None:
+    """Build a real crop/scale transform for auto-zoom regions.
 
-    Camera/cursor compositing is represented in the render plan and can be
-    consumed by a future frame renderer. We never claim that a synthetic source
-    is a playable recording.
+    Screen capture remains native. Export is a separate concern: stream-copy
+    cannot express an edit, so an edited project is re-encoded with a
+    time-dependent crop expression while the render plan remains canonical.
     """
+    if not project.cameras and not project.zoom_keyframes:
+        return None
+    scale_expr, focus_u, focus_v = "1", "0.5", "0.5"
+    for region in sorted(project.cameras, key=lambda item: item.start_us):
+        start = max(0.0, region.start_us / 1_000_000)
+        end = max(start, region.end_us / 1_000_000)
+        scale_expr = f"if(between(t,{start:.6f},{end:.6f}),{region.scale:.6f},{scale_expr})"
+        focus_u = f"if(between(t,{start:.6f},{end:.6f}),{region.u:.6f},{focus_u})"
+        focus_v = f"if(between(t,{start:.6f},{end:.6f}),{region.v:.6f},{focus_v})"
+    crop_w = f"iw/({scale_expr})"
+    crop_h = f"ih/({scale_expr})"
+    crop_x = f"max(0,min(iw-{crop_w},({focus_u})*iw-{crop_w}/2))"
+    crop_y = f"max(0,min(ih-{crop_h},({focus_v})*ih-{crop_h}/2))"
+    canvas = project.style.get("canvas", {})
+    width = int(canvas.get("width", 1920))
+    height = int(canvas.get("height", 1080))
+    filter_graph = f"crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale={width}:{height}"
+    if str(project.cursor_mode).casefold() in {"still", "follow", "cursor-follow"}:
+        # The native cursor is intentionally hidden during WGC capture. This
+        # stable marker is the export-side equivalent until cursor sprite
+        # compositing is moved into the native renderer.
+        filter_graph += ",drawbox=x=iw/2-4:y=ih/2-4:w=8:h=8:color=white@0.95:t=fill"
+    return filter_graph
+
+
+def build_ffmpeg_command(project: Project, output_path: str | Path, ffmpeg: str = "ffmpeg") -> list[str]:
+    """Build an export command for a real source asset and its camera edits."""
     source = next((item.get("path") for item in project.media if item.get("kind") == "screen"), None)
     if not source or str(source).startswith("synthetic://"):
         raise ValueError("a real screen media source is required for FFmpeg export")
@@ -39,13 +66,18 @@ def build_ffmpeg_command(project: Project, output_path: str | Path, ffmpeg: str 
     if not source_path.is_file():
         raise FileNotFoundError(f"The recorded screen file does not exist: {source_path}")
     codec = str(project.export.get("video_codec", "libx264") or "libx264")
+    transform = _camera_filter(project)
+    if transform and codec == "copy":
+        codec = "libx264"
     command = [ffmpeg, "-hide_banner", "-y", "-i", str(source_path)]
-    if codec == "copy" and not project.cameras:
+    if codec == "copy" and not transform:
         command.extend(["-c:v", "copy"])
     elif codec in {"libx264", "libx264_hq"}:
         command.extend(["-c:v", "libx264", "-preset", "medium", "-crf", "18" if codec == "libx264_hq" else "23", "-pix_fmt", "yuv420p"])
     else:
         command.extend(["-c:v", codec, "-pix_fmt", "yuv420p"])
+    if transform:
+        command.extend(["-vf", transform])
     command.extend(["-movflags", "+faststart", str(output_path)])
     return command
 
@@ -82,6 +114,8 @@ def export_project(project: Project, output_path: str | Path, *, run_ffmpeg: boo
             raise FileNotFoundError(f"The recorded screen file does not exist: {source_path}")
         if source_path.suffix.lower() != output.suffix.lower():
             raise RuntimeError("Native export currently supports lossless MP4 stream copy only; choose an MP4 output or explicitly enable the legacy FFmpeg exporter.")
+        if _camera_filter(project) and (project.elements or project.zoom_keyframes):
+            return export_project(project, output, run_ffmpeg=True)
         shutil.copyfile(source_path, output)
         return ExportResult(output, plan_path, "native-copy", ())
 

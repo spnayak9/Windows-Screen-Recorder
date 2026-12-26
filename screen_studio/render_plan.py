@@ -25,6 +25,8 @@ def build_render_plan(project: Project) -> dict[str, Any]:
         "audio_tracks": list(project.audio_tracks),
         "captions": list(project.captions),
         "annotations": list(project.annotations),
+        "elements": list(project.elements),
+        "cursor_mode": project.cursor_mode,
         "export": project.export,
     }
 

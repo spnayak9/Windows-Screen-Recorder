@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 import time
 
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QRectF, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QCursor, QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -29,6 +29,9 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QSpinBox,
     QDoubleSpinBox,
+    QDialog,
+    QDialogButtonBox,
+    QMenu,
     QSplitter,
     QStatusBar,
     QTabWidget,
@@ -43,9 +46,11 @@ from .models import CameraRegion, Clip, CursorSample, Project
 from .preview import PreviewWidget
 from .render_plan import write_render_plan
 from .library import ProjectCard, create_project, filter_projects, scan_projects
+from .layers import ensure_elements, kind_for_path, make_element, normalize_element, track_for_kind
 from .native_media import enumerate_sources
 from .screen_capture import enumerate_monitors, enumerate_windows
 from .timeline import TimelineModel
+from .sync import auto_sync_project, write_capture_manifest
 
 
 class DeviceDiscoveryWorker(QObject):
@@ -64,16 +69,21 @@ class DeviceDiscoveryWorker(QObject):
 
 class TimelineWidget(QWidget):
     playheadChanged = Signal(int)
+    elementSelected = Signal(str)
+    contextAction = Signal(str, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.project: Project | None = None
         self.time_us = 0
+        self.selected_element_id = ""
         self.setMinimumHeight(220)
         self.setMouseTracking(True)
 
     def set_project(self, project: Project | None) -> None:
         self.project = project
+        if project is not None:
+            ensure_elements(project)
         self.update()
 
     def set_time(self, time_us: int) -> None:
@@ -101,11 +111,38 @@ class TimelineWidget(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         track_y = {"VIDEO": 42, "CAMERA": 76, "AUDIO": 110, "ZOOM": 144, "CAPTIONS": 178}
         track_color = {"VIDEO": "#2f80ed", "CAMERA": "#a66cff", "AUDIO": "#2dd4a7", "ZOOM": "#f59e0b", "CAPTIONS": "#e879f9"}
+        elements = project.elements
+        if elements:
+            track_y_by_name = {"video": track_y["VIDEO"], "camera": track_y["CAMERA"], "audio": track_y["AUDIO"], "zoom": track_y["ZOOM"], "captions": track_y["CAPTIONS"]}
+            colors = {"video": "#2f80ed", "camera": "#a66cff", "audio": "#2dd4a7", "zoom": "#f59e0b", "captions": "#e879f9"}
+            self._element_rects = {}
+            for element in elements:
+                item = normalize_element(element)
+                track = str(item.get("track", "video"))
+                if track not in track_y_by_name:
+                    continue
+                start = left + (right - left) * int(item["start_us"]) / duration
+                end = left + (right - left) * int(item["end_us"]) / duration
+                element_rect = QRectF(start, track_y_by_name[track], max(4.0, end - start), 24)
+                self._element_rects[str(item["id"])] = element_rect
+                painter.setBrush(QColor(colors[track]))
+                painter.drawRoundedRect(element_rect, 4, 4)
+                if str(item["id"]) == self.selected_element_id:
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor("#ffffff"), 2))
+                    painter.drawRoundedRect(element_rect.adjusted(1, 1, -1, -1), 4, 4)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                painter.setPen(QColor("#f4f7fb"))
+                painter.drawText(element_rect.adjusted(6, 0, -4, 0), Qt.AlignmentFlag.AlignVCenter, str(item.get("label", item.get("kind", "media")))[:28])
+                painter.setPen(Qt.PenStyle.NoPen)
+        else:
+            self._element_rects = {}
         painter.setBrush(QColor(track_color["VIDEO"]))
-        for clip in project.clips:
-            start = left + (right - left) * clip.timeline_in_us / duration
-            end = left + (right - left) * clip.timeline_out_us / duration
-            painter.drawRoundedRect(start, track_y["VIDEO"], max(4.0, end - start), 26, 4, 4)
+        if not elements:
+            for clip in project.clips:
+                start = left + (right - left) * clip.timeline_in_us / duration
+                end = left + (right - left) * clip.timeline_out_us / duration
+                painter.drawRoundedRect(start, track_y["VIDEO"], max(4.0, end - start), 26, 4, 4)
         painter.setBrush(QColor(track_color["CAMERA"]))
         for overlay in project.overlays:
             if overlay.get("kind") != "webcam":
@@ -136,11 +173,56 @@ class TimelineWidget(QWidget):
             painter.drawText(12, y + 18, label)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if event.button() == Qt.MouseButton.RightButton:
+            element_id = self._element_at(event.position().x(), event.position().y())
+            if element_id:
+                self.selected_element_id = element_id
+                self.elementSelected.emit(element_id)
+                self.update()
+            menu = QMenu(self)
+            add_action = menu.addAction("Add media to timeline…")
+            if element_id:
+                menu.addSeparator()
+                edit_action = menu.addAction("Edit element settings…")
+                remove_action = menu.addAction("Remove element")
+                move_left_action = menu.addAction("Move earlier")
+                move_right_action = menu.addAction("Move later")
+                bring_front_action = menu.addAction("Bring to front")
+                send_back_action = menu.addAction("Send to back")
+            else:
+                edit_action = remove_action = move_left_action = move_right_action = bring_front_action = send_back_action = None
+            chosen = menu.exec(event.globalPosition().toPoint())
+            if chosen is add_action:
+                self.contextAction.emit("add", "")
+            elif element_id and chosen is edit_action:
+                self.contextAction.emit("edit", element_id)
+            elif element_id and chosen is remove_action:
+                self.contextAction.emit("remove", element_id)
+            elif element_id and chosen is move_left_action:
+                self.contextAction.emit("left", element_id)
+            elif element_id and chosen is move_right_action:
+                self.contextAction.emit("right", element_id)
+            elif element_id and chosen is bring_front_action:
+                self.contextAction.emit("front", element_id)
+            elif element_id and chosen is send_back_action:
+                self.contextAction.emit("back", element_id)
+            return
         if self.project and self.project.duration_us > 0 and event.button() == Qt.MouseButton.LeftButton:
+            element_id = self._element_at(event.position().x(), event.position().y())
+            if element_id:
+                self.selected_element_id = element_id
+                self.elementSelected.emit(element_id)
+                self.update()
             left, right = 12.0, float(self.width() - 12)
             ratio = min(1.0, max(0.0, (event.position().x() - left) / max(1.0, right - left)))
             self.playheadChanged.emit(round(ratio * self.project.duration_us))
         super().mousePressEvent(event)
+
+    def _element_at(self, x: float, y: float) -> str | None:
+        for element_id, rect in getattr(self, "_element_rects", {}).items():
+            if rect.contains(x, y):
+                return element_id
+        return None
 
 
 class ProjectBrowserWidget(QWidget):
@@ -163,7 +245,7 @@ class ProjectBrowserWidget(QWidget):
         brand.setObjectName("brandLabel")
         header.addWidget(brand)
         header.addStretch(1)
-        new_button = QPushButton("＋  New recording")
+        new_button = QPushButton("＋  New project")
         new_button.setObjectName("primaryButton")
         new_button.clicked.connect(self.new_project_requested)
         header.addWidget(new_button)
@@ -249,6 +331,152 @@ class ProjectBrowserWidget(QWidget):
             self.open_project_requested.emit(filename)
 
 
+class RecordingSettingsDialog(QDialog):
+    """Capture/export settings kept out of the editing inspector."""
+
+    def __init__(self, window: "ScreenStudioWindow", parent: QWidget | None = None) -> None:
+        super().__init__(parent or window)
+        self.setWindowTitle("Recording and export settings")
+        self.setMinimumWidth(430)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.source = QComboBox()
+        self.source.addItem("Entire display", "monitor")
+        self.source.addItem("Application window", "window")
+        self.source.setCurrentIndex(max(0, self.source.findData(window.source_combo.currentData())))
+        self.width = QSpinBox()
+        self.width.setRange(320, 7680)
+        self.width.setValue(1920)
+        self.height = QSpinBox()
+        self.height.setRange(240, 4320)
+        self.height.setValue(1080)
+        self.fps = QSpinBox()
+        self.fps.setRange(1, 240)
+        self.fps.setValue(60)
+        self.codec = QComboBox()
+        for index in range(window.codec_combo.count()):
+            self.codec.addItem(window.codec_combo.itemText(index), window.codec_combo.itemData(index))
+        self.codec.setCurrentIndex(max(0, self.codec.findData(window.codec_combo.currentData())))
+        self.quality = QComboBox()
+        for index in range(window.quality_combo.count()):
+            self.quality.addItem(window.quality_combo.itemText(index), window.quality_combo.itemData(index))
+        self.quality.setCurrentIndex(max(0, self.quality.findData(window.quality_combo.currentData())))
+        self.container = QComboBox()
+        self.container.addItems(["MP4", "MKV", "WebM"])
+        self.system_audio = QCheckBox("Windows system audio (WASAPI loopback)")
+        self.system_audio.setChecked(window.system_audio_checkbox.isChecked())
+        self.microphone = QCheckBox("Microphone (WASAPI)")
+        self.microphone.setChecked(window.microphone_checkbox.isChecked())
+        self.camera = QCheckBox("Camera feed")
+        self.camera.setChecked(window.webcam_enabled.isChecked())
+        form.addRow("Capture source", self.source)
+        form.addRow("Width", self.width)
+        form.addRow("Height", self.height)
+        form.addRow("Frame rate", self.fps)
+        form.addRow("Native encoder", self.codec)
+        form.addRow("Quality", self.quality)
+        form.addRow("Container", self.container)
+        form.addRow(self.camera)
+        form.addRow(self.system_audio)
+        form.addRow(self.microphone)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("Capture uses the native WGC/D3D11 engine. Export transforms are applied only when you export an edited project."))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def apply(self, window: "ScreenStudioWindow") -> None:
+        source_index = window.source_combo.findData(self.source.currentData())
+        if source_index >= 0:
+            window.source_combo.setCurrentIndex(source_index)
+        window.codec_combo.setCurrentIndex(max(0, window.codec_combo.findData(self.codec.currentData())))
+        window.quality_combo.setCurrentIndex(max(0, window.quality_combo.findData(self.quality.currentData())))
+        window.system_audio_checkbox.setChecked(self.system_audio.isChecked())
+        window.microphone_checkbox.setChecked(self.microphone.isChecked())
+        window.webcam_enabled.setChecked(self.camera.isChecked())
+        window.capture_settings = {
+            "width": self.width.value(),
+            "height": self.height.value(),
+            "fps": self.fps.value(),
+            "container": self.container.currentText().casefold(),
+        }
+
+
+class RecordingHud(QWidget):
+    """User-visible recording controls excluded from Windows capture."""
+
+    pauseRequested = Signal()
+    stopRequested = Signal()
+    settingsRequested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet("QWidget#recordingHud { background:#161b22; border:1px solid #3b4654; border-radius:10px; } QPushButton { padding:5px 9px; }")
+        self.setObjectName("recordingHud")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 6)
+        self.duration_label = QLabel("00:00")
+        self.duration_label.setMinimumWidth(52)
+        self.pause_button = QPushButton("Pause")
+        stop_button = QPushButton("Stop")
+        settings_button = QPushButton("⚙")
+        self.pause_button.clicked.connect(self.pauseRequested)
+        stop_button.clicked.connect(self.stopRequested)
+        settings_button.clicked.connect(self.settingsRequested)
+        layout.addWidget(QLabel("● Recording"))
+        layout.addWidget(self.duration_label)
+        layout.addWidget(self.pause_button)
+        layout.addWidget(settings_button)
+        layout.addWidget(stop_button)
+        self._started_ns = 0
+        self._paused_ns = 0
+        self._pause_started_ns = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self._update_duration)
+
+    def start_recording(self) -> None:
+        self._started_ns = time.perf_counter_ns()
+        self._paused_ns = 0
+        self._pause_started_ns = 0
+        self.pause_button.setText("Pause")
+        self._timer.start()
+        self.show()
+        self.raise_()
+        self._exclude_from_capture()
+
+    def set_paused(self, paused: bool) -> None:
+        now = time.perf_counter_ns()
+        if paused and not self._pause_started_ns:
+            self._pause_started_ns = now
+            self.pause_button.setText("Resume")
+        elif not paused and self._pause_started_ns:
+            self._paused_ns += now - self._pause_started_ns
+            self._pause_started_ns = 0
+            self.pause_button.setText("Pause")
+
+    def _update_duration(self) -> None:
+        now = self._pause_started_ns or time.perf_counter_ns()
+        elapsed = max(0, (now - self._started_ns - self._paused_ns) // 1_000_000_000)
+        self.duration_label.setText(f"{elapsed // 60:02d}:{elapsed % 60:02d}")
+
+    def _exclude_from_capture(self) -> None:
+        if not hasattr(self, "winId"):
+            return
+        try:
+            import ctypes
+            # WDA_EXCLUDEFROMCAPTURE is supported by Windows 10 2004+.
+            ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), 0x11)
+        except (AttributeError, OSError):
+            pass
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self._timer.stop()
+        super().closeEvent(event)
+
+
 class ScreenStudioWindow(QMainWindow):
     def __init__(self, project: Project | None = None, project_path: Path | None = None) -> None:
         super().__init__()
@@ -259,11 +487,18 @@ class ScreenStudioWindow(QMainWindow):
         self.capture_engine = None
         self.capture_request: CaptureRequest | None = None
         self.capture_started_ns = 0
+        self.capture_settings: dict[str, object] = {"width": 1920, "height": 1080, "fps": 60, "container": "mp4"}
+        self._capture_paused = False
+        self.capture_manifest_path: Path | None = None
         self.playing = False
         self._discovery_thread: QThread | None = None
         self._discovery_worker: DeviceDiscoveryWorker | None = None
         self._discovered_sources: dict[str, list[dict]] = {}
         self._build_ui()
+        self.hud = RecordingHud(self)
+        self.hud.pauseRequested.connect(self._toggle_capture_pause)
+        self.hud.stopRequested.connect(self._stop_capture)
+        self.hud.settingsRequested.connect(self._open_recording_settings)
         self._toggle_webcam_overlay(True)
         self._refresh_ui()
         if not self._opened_with_project:
@@ -307,6 +542,8 @@ class ScreenStudioWindow(QMainWindow):
         self.preview.clicked.connect(self._preview_clicked)
         self.timeline_view = TimelineWidget()
         self.timeline_view.playheadChanged.connect(self._set_time)
+        self.timeline_view.contextAction.connect(self._timeline_context_action)
+        self.timeline_view.elementSelected.connect(self._select_element)
         self.time_slider = QSlider(Qt.Orientation.Horizontal)
         self.time_slider.setRange(0, 10_000_000)
         self.time_slider.valueChanged.connect(self._set_time)
@@ -390,7 +627,12 @@ class ScreenStudioWindow(QMainWindow):
         self.cursor_size_slider.setValue(100)
         self.cursor_effect_combo = QComboBox()
         self.cursor_effect_combo.addItems(["None", "Ripple", "Spotlight", "Burst"])
+        self.cursor_mode_combo = QComboBox()
+        self.cursor_mode_combo.addItem("Free cursor", "free")
+        self.cursor_mode_combo.addItem("Still cursor · camera follows", "still")
+        self.cursor_mode_combo.currentIndexChanged.connect(self._cursor_mode_changed)
         cursor_form = QFormLayout()
+        cursor_form.addRow("Presentation", self.cursor_mode_combo)
         cursor_form.addRow("Cursor size", self.cursor_size_slider)
         cursor_form.addRow("Click effect", self.cursor_effect_combo)
         cursor_form.addRow(QCheckBox("Scale cursor on click"))
@@ -471,6 +713,23 @@ class ScreenStudioWindow(QMainWindow):
         overview_layout.addWidget(self.info_label)
         overview_layout.addWidget(QLabel("Camera regions"))
         overview_layout.addWidget(self.zoom_list)
+        overview_layout.addWidget(QLabel("Project files"))
+        self.project_files = QListWidget()
+        self.project_files.setMinimumHeight(90)
+        overview_layout.addWidget(self.project_files)
+        files_row = QHBoxLayout()
+        add_file_button = QPushButton("Add external file")
+        add_file_button.clicked.connect(self._add_external_file)
+        add_timeline_button = QPushButton("Add selected")
+        add_timeline_button.clicked.connect(self._add_selected_file_to_timeline)
+        files_row.addWidget(add_file_button)
+        files_row.addWidget(add_timeline_button)
+        overview_layout.addLayout(files_row)
+        sync_row = QHBoxLayout()
+        sync_button = QPushButton("Auto-sync capture files")
+        sync_button.clicked.connect(self._auto_sync_capture)
+        sync_row.addWidget(sync_button)
+        overview_layout.addLayout(sync_row)
         overview_layout.addWidget(zoom_group)
         overview_layout.addStretch(1)
 
@@ -527,6 +786,7 @@ class ScreenStudioWindow(QMainWindow):
         self.auto_zoom_button = QPushButton("Auto-zoom")
         self.export_button = QPushButton("Export plan")
         self.media_export_button = QPushButton("Export media")
+        self.settings_button = QPushButton("⚙ Settings")
         self.play_button = QPushButton("Play")
         self.new_button.clicked.connect(self._new_project)
         self.home_button.clicked.connect(self._show_browser)
@@ -537,6 +797,7 @@ class ScreenStudioWindow(QMainWindow):
         self.auto_zoom_button.clicked.connect(self._auto_zoom)
         self.export_button.clicked.connect(self._export_plan)
         self.media_export_button.clicked.connect(self._export_media)
+        self.settings_button.clicked.connect(self._open_recording_settings)
         self.play_button.clicked.connect(self._toggle_play)
         buttons = (self.home_button, self.new_button, self.open_button, self.save_button, self.capture_button,
                    self.stop_button, self.auto_zoom_button, self.export_button, self.media_export_button, self.play_button)
@@ -545,6 +806,7 @@ class ScreenStudioWindow(QMainWindow):
             controls.addWidget(button, index // 5, index % 5)
         for column in range(5):
             controls.setColumnStretch(column, 1)
+        controls.addWidget(self.settings_button, 2, 0, 1, 5)
 
         timeline_box = QWidget()
         timeline_layout = QVBoxLayout(timeline_box)
@@ -675,6 +937,7 @@ class ScreenStudioWindow(QMainWindow):
         capture_menu.addAction(action)
 
     def _refresh_ui(self) -> None:
+        ensure_elements(self.project)
         self.preview.set_project(self.project)
         self.timeline_view.set_project(self.project)
         self.time_slider.setRange(0, max(1, self.project.duration_us))
@@ -696,8 +959,132 @@ class ScreenStudioWindow(QMainWindow):
                     f"K{index}. {int(keyframe.get('time_us', 0)) / 1e6:.2f}s  x{float(keyframe.get('scale', 1.0)):.1f}  (manual)"
                 )
             )
+        self.project_files.clear()
+        for media in self.project.media:
+            item = QListWidgetItem(f"{media.get('kind', 'media').title()}  ·  {Path(str(media.get('path', ''))).name}")
+            item.setData(Qt.ItemDataRole.UserRole, media.get("id"))
+            self.project_files.addItem(item)
+        if hasattr(self, "cursor_mode_combo"):
+            index = self.cursor_mode_combo.findData(self.project.cursor_mode)
+            if index >= 0:
+                self.cursor_mode_combo.blockSignals(True)
+                self.cursor_mode_combo.setCurrentIndex(index)
+                self.cursor_mode_combo.blockSignals(False)
         self.stop_button.setEnabled(self.capture_engine is not None)
         self.capture_button.setEnabled(self.capture_engine is None)
+
+    def _cursor_mode_changed(self) -> None:
+        self.project.cursor_mode = str(self.cursor_mode_combo.currentData() or "free")
+        self.preview.update()
+        self.statusBar().showMessage("Cursor follows the source camera" if self.project.cursor_mode == "still" else "Cursor follows its recorded position")
+
+    def _select_element(self, element_id: str) -> None:
+        element = next((item for item in self.project.elements if str(item.get("id")) == element_id), None)
+        if element:
+            self.statusBar().showMessage(f"Selected {element.get('label', element.get('kind', 'element'))}")
+
+    def _timeline_context_action(self, action: str, element_id: str) -> None:
+        if action == "add":
+            self._add_external_file(add_to_timeline=True)
+            return
+        element = next((item for item in self.project.elements if str(item.get("id")) == element_id), None)
+        if element is None:
+            return
+        if action == "remove":
+            self.project.elements = [item for item in self.project.elements if str(item.get("id")) != element_id]
+        elif action in {"left", "right"}:
+            delta = -100_000 if action == "left" else 100_000
+            start = max(0, int(element.get("start_us", 0)) + delta)
+            end = max(start + 1, int(element.get("end_us", start + 1)) + delta)
+            element["start_us"], element["end_us"] = start, end
+        elif action == "front":
+            top = max((int(item.get("z_index", 0)) for item in self.project.elements if item.get("track") == element.get("track")), default=0)
+            element["z_index"] = top + 1
+        elif action == "back":
+            bottom = min((int(item.get("z_index", 0)) for item in self.project.elements if item.get("track") == element.get("track")), default=0)
+            element["z_index"] = bottom - 1
+        elif action == "edit":
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Element settings")
+            form = QFormLayout(dialog)
+            label = QLineEdit(str(element.get("label", "Media")))
+            start = QSpinBox(); start.setRange(0, 86_400_000_000); start.setValue(int(element.get("start_us", 0)))
+            end = QSpinBox(); end.setRange(1, 86_400_000_000); end.setValue(int(element.get("end_us", 1)))
+            z_index = QSpinBox(); z_index.setRange(-9999, 9999); z_index.setValue(int(element.get("z_index", 0)))
+            form.addRow("Label", label); form.addRow("Start (µs)", start); form.addRow("End (µs)", end); form.addRow("Z order", z_index)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+            buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject); form.addRow(buttons)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                element["label"] = label.text().strip() or "Media"
+                element["start_us"] = start.value()
+                element["end_us"] = max(start.value() + 1, end.value())
+                element["z_index"] = z_index.value()
+        self.project.duration_us = max(self.project.duration_us, max((int(item.get("end_us", 0)) for item in self.project.elements), default=1))
+        self._refresh_ui()
+
+    def _add_external_file(self, add_to_timeline: bool = False) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, "Add media to project", "", "Media files (*.mp4 *.mov *.mkv *.webm *.wav *.mp3 *.m4a *.png *.jpg);;All files (*.*)")
+        if filename:
+            self._add_media_path(Path(filename), add_to_timeline)
+
+    def _add_media_path(self, path: Path, add_to_timeline: bool = True) -> None:
+        resolved = str(path.resolve())
+        asset_id = resolved
+        kind = kind_for_path(path)
+        if not any(str(item.get("path")) == resolved for item in self.project.media):
+            self.project.media.append({"id": asset_id, "kind": kind, "path": resolved})
+        if add_to_timeline and not any(str(item.get("asset_id")) == asset_id for item in self.project.elements):
+            start = 0 if kind in {"video", "image"} else 0
+            end = max(self.project.duration_us, 5_000_000) if kind in {"video", "audio"} else max(self.project.duration_us, 2_000_000)
+            self.project.elements.append(make_element(asset_id, kind, start, end, label=path.name))
+            self.project.duration_us = max(self.project.duration_us, end)
+            if kind == "video" and not any(item.get("kind") == "screen" for item in self.project.media):
+                self.project.media[-1]["kind"] = "screen"
+        self._refresh_ui()
+        self.statusBar().showMessage(f"Added {path.name} to project files")
+
+    def _add_selected_file_to_timeline(self) -> None:
+        item = self.project_files.currentItem()
+        if item is None:
+            return
+        asset_id = item.data(Qt.ItemDataRole.UserRole)
+        media = next((entry for entry in self.project.media if entry.get("id") == asset_id), None)
+        if media:
+            self._add_media_path(Path(str(media.get("path", ""))), add_to_timeline=True)
+
+    def _auto_sync_capture(self) -> None:
+        path = self.capture_manifest_path
+        if path is None or not path.exists():
+            filename, _ = QFileDialog.getOpenFileName(self, "Choose capture sync manifest", "", "Capture manifest (*.json)")
+            if not filename:
+                return
+            path = Path(filename)
+        try:
+            count = auto_sync_project(self.project, path)
+            self._refresh_ui()
+            self.statusBar().showMessage(f"Auto-sync added {count} available capture stream(s)")
+        except (OSError, ValueError, TypeError) as exc:
+            QMessageBox.critical(self, "Auto-sync failed", str(exc))
+
+    def _open_recording_settings(self) -> None:
+        dialog = RecordingSettingsDialog(self, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            dialog.apply(self)
+            self.statusBar().showMessage("Recording settings updated")
+
+    def _toggle_capture_pause(self) -> None:
+        if self.capture_engine is None:
+            return
+        if self._capture_paused:
+            resumed = self.capture_engine.resume()
+            if resumed:
+                self._capture_paused = False
+                self.hud.set_paused(False)
+                self.statusBar().showMessage("Recording resumed")
+        elif self.capture_engine.pause():
+            self._capture_paused = True
+            self.hud.set_paused(True)
+            self.statusBar().showMessage("Recording paused")
 
     def _refresh_capture_targets(self) -> None:
         if not hasattr(self, "capture_target"):
@@ -859,6 +1246,8 @@ class ScreenStudioWindow(QMainWindow):
 
     def _tick(self) -> None:
         if self.capture_engine is not None:
+            if self._capture_paused:
+                return
             elapsed = (time.perf_counter_ns() - self.capture_started_ns) // 1000
             screen = QApplication.primaryScreen()
             geometry = screen.availableGeometry() if screen else None
@@ -886,12 +1275,14 @@ class ScreenStudioWindow(QMainWindow):
     def _new_project(self) -> None:
         if self.capture_engine is not None:
             self._stop_capture()
-        self.project = Project(name="Untitled recording", duration_us=10_000_000)
+        self.project, self.project_path = create_project(name="Untitled project")
+        self.project.duration_us = 10_000_000
         self.project.clips = [Clip("screen-1", 0, self.project.duration_us, 0, self.project.duration_us)]
         self.project.overlays = []
-        self.project_path = None
+        self.project.elements = []
         self.timeline = TimelineModel(self.project)
         self._toggle_webcam_overlay(True)
+        self.project.save_atomic(self.project_path)
         self._refresh_ui()
         self._show_editor()
         self.statusBar().showMessage("Created a new project")
@@ -923,20 +1314,24 @@ class ScreenStudioWindow(QMainWindow):
         self.statusBar().showMessage(f"Saved {path}")
 
     def _start_capture(self) -> None:
-        capture_dir = Path.cwd() / "build" / "captures" / datetime.now().strftime("session-%Y%m%d-%H%M%S")
+        base_dir = self.project_path.parent if self.project_path is not None else Path.cwd() / "build" / "projects"
+        capture_dir = base_dir / "captures" / datetime.now().strftime("session-%Y%m%d-%H%M%S")
         source_kind = str(self.source_combo.currentData() or "monitor")
         target = self.capture_target.currentData()
         monitor_index = int(target) if source_kind == "monitor" and target is not None else -1
         window_title = str(target or "") if source_kind == "window" else ""
         output_file = capture_dir / "screen.mp4"
+        width = int(self.capture_settings.get("width", 1920))
+        height = int(self.capture_settings.get("height", 1080))
+        fps = int(self.capture_settings.get("fps", 60))
         camera = self.camera_combo.currentData()
         camera_mode = self.camera_mode_combo.currentData() or (0, 0, 0)
         self.capture_request = CaptureRequest(
             capture_dir,
             source_kind=source_kind,
-            width=1920,
-            height=1080,
-            fps=60,
+            width=width,
+            height=height,
+            fps=fps,
             monitor_index=monitor_index,
             window_title=window_title,
             video_codec="native_h264",
@@ -959,6 +1354,7 @@ class ScreenStudioWindow(QMainWindow):
             QMessageBox.critical(self, "Capture failed", str(exc))
             return
         self.capture_started_ns = time.perf_counter_ns()
+        self._capture_paused = False
         media = [{"id": "screen-1", "kind": "screen", "path": str(output_file)}]
         if self.webcam_enabled.isChecked() and isinstance(camera, dict):
             media.append({"id": "camera-1", "kind": "camera", "path": "native://camera", "device_id": camera.get("device_id", "")})
@@ -973,6 +1369,8 @@ class ScreenStudioWindow(QMainWindow):
         self.project = Project(name=self.project.name, duration_us=1, media=media, overlays=overlays, audio_tracks=audio_tracks)
         self.timeline = TimelineModel(self.project)
         self.timer.start()
+        self.hud.start_recording()
+        self.hud.move(self.geometry().center().x() - self.hud.width() // 2, max(20, self.geometry().top() + 42))
         self._refresh_ui()
         self.statusBar().showMessage(f"Recording with {metadata['backend']} into {capture_dir}")
 
@@ -984,6 +1382,7 @@ class ScreenStudioWindow(QMainWindow):
         project_name = self.project.name
         configured_overlays = list(self.project.overlays)
         configured_audio = list(self.project.audio_tracks)
+        request = self.capture_request
         try:
             self.project = self.capture_engine.stop(self.capture_request, duration_us)
             self.project.name = project_name
@@ -996,6 +1395,26 @@ class ScreenStudioWindow(QMainWindow):
             ]
             self.project.clips = [Clip("screen-1", 0, self.project.duration_us, 0, self.project.duration_us)]
             self.project.cameras = suggest_zoom_regions(self.project.cursor, self.project.duration_us)
+            self.project.elements = [item for item in self.project.elements if item.get("kind") != "autozoom"]
+            self.project.elements.extend(
+                make_element(f"zoom-{index + 1}", "autozoom", region.start_us, region.end_us, label=f"Auto-zoom {index + 1}", region_index=index, scale=region.scale)
+                for index, region in enumerate(self.project.cameras)
+            )
+            streams = [
+                {"id": "screen-1", "kind": "screen", "path": str(request.output_file or request.output_dir / "screen.mp4"), "start_us": 0, "end_us": self.project.duration_us},
+            ]
+            if request.system_audio:
+                streams.append({"id": "system-audio", "kind": "system", "path": str(request.output_dir / "system-audio.wav"), "start_us": 0, "end_us": self.project.duration_us, "requested": True})
+            if request.microphone:
+                streams.append({"id": "microphone", "kind": "microphone", "path": str(request.output_dir / "microphone.wav"), "start_us": 0, "end_us": self.project.duration_us, "requested": True})
+            if request.camera_id:
+                streams.append({"id": "camera-1", "kind": "camera", "path": str(request.output_dir / "camera.mp4"), "start_us": 0, "end_us": self.project.duration_us, "requested": True})
+            self.capture_manifest_path = write_capture_manifest(
+                request.output_dir / "capture.timeline.json",
+                project_id=self.project.project_id,
+                duration_us=self.project.duration_us,
+                streams=streams,
+            )
             self.timeline = TimelineModel(self.project)
             self.statusBar().showMessage(f"Capture complete: {self.project.duration_us / 1_000_000:.2f}s")
         except Exception as exc:  # noqa: BLE001 - surface backend errors in UI
@@ -1003,10 +1422,17 @@ class ScreenStudioWindow(QMainWindow):
         finally:
             self.capture_engine = None
             self.capture_request = None
+            self._capture_paused = False
+            self.hud.hide()
             self._refresh_ui()
 
     def _auto_zoom(self) -> None:
         self.project.cameras = suggest_zoom_regions(self.project.cursor, self.project.duration_us)
+        self.project.elements = [item for item in self.project.elements if item.get("kind") != "autozoom"]
+        self.project.elements.extend(
+            make_element(f"zoom-{index + 1}", "autozoom", region.start_us, region.end_us, label=f"Auto-zoom {index + 1}", region_index=index, scale=region.scale)
+            for index, region in enumerate(self.project.cameras)
+        )
         self._refresh_ui()
         self.statusBar().showMessage(f"Generated {len(self.project.cameras)} camera regions")
 

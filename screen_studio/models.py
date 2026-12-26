@@ -97,6 +97,11 @@ class Project:
     captions: list[dict[str, Any]] = field(default_factory=list)
     annotations: list[dict[str, Any]] = field(default_factory=list)
     zoom_keyframes: list[dict[str, Any]] = field(default_factory=list)
+    # Unified editor elements. The legacy clips/overlays/audio fields remain
+    # readable for older projects; elements are the source of truth for new
+    # timeline interactions and preserve z-order independently per track.
+    elements: list[dict[str, Any]] = field(default_factory=list)
+    cursor_mode: str = "free"
     style: dict[str, Any] = field(
         default_factory=lambda: {
             "canvas": {"width": 1920, "height": 1080},
@@ -131,6 +136,8 @@ class Project:
             "captions": self.captions,
             "annotations": self.annotations,
             "zoom_keyframes": self.zoom_keyframes,
+            "elements": self.elements,
+            "cursor_mode": self.cursor_mode,
             "style": self.style,
             "export": self.export,
         }
@@ -158,6 +165,8 @@ class Project:
             captions=list(raw.get("captions", [])),
             annotations=list(raw.get("annotations", [])),
             zoom_keyframes=list(raw.get("zoom_keyframes", [])),
+            elements=list(raw.get("elements", [])),
+            cursor_mode=str(raw.get("cursor_mode", "free") or "free"),
             style=dict(raw.get("style", {})),
             export=dict(raw.get("export", {})),
         )

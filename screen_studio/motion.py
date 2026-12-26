@@ -198,3 +198,23 @@ def camera_crop_rect(u: float, v: float, scale: float) -> tuple[float, float, fl
     half_x = 0.5 / scale
     half_y = 0.5 / scale
     return u - half_x, v - half_y, u + half_x, v + half_y
+
+
+def camera_state_for_cursor_mode(
+    regions: list[object],
+    cursor: list[CursorSample],
+    time_us: int,
+    keyframes: list[dict] | None = None,
+    mode: str = "free",
+) -> tuple[float, float, float]:
+    """Resolve the camera with the optional still-cursor presentation mode."""
+    state = camera_state_at_time(regions, time_us, keyframes)
+    if str(mode).casefold() not in {"still", "follow", "cursor-follow"}:
+        return state
+    point = interpolate_cursor(smooth_cursor(cursor), time_us)
+    if point is None:
+        return state
+    # A follow camera needs a visible crop even when no explicit zoom block is
+    # active; 1.25 is the subtle default and remains user-adjustable through
+    # explicit zoom keyframes/regions.
+    return camera_transform(point[0], point[1], max(state[2], 1.25))

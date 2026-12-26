@@ -39,7 +39,7 @@ def scan_projects(root: str | Path | None = None) -> list[ProjectCard]:
     if not directory.exists():
         return []
     cards: list[ProjectCard] = []
-    for path in directory.glob("*.screenstudio"):
+    for path in directory.rglob("*.screenstudio"):
         try:
             project = Project.load(path)
             cards.append(
@@ -61,7 +61,9 @@ def create_project(root: str | Path | None = None, name: str = "Untitled recordi
     directory = default_library_root(root)
     directory.mkdir(parents=True, exist_ok=True)
     project = Project(name=name, duration_us=10_000_000)
-    project_path = directory / f"{project.project_id}.screenstudio"
+    project_folder = directory / project.project_id
+    project_folder.mkdir(parents=True, exist_ok=True)
+    project_path = project_folder / f"{project.project_id}.screenstudio"
     project.save_atomic(project_path)
     return project, project_path
 

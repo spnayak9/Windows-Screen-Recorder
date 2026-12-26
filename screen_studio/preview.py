@@ -2,20 +2,27 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal, QUrl
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+try:  # QtMultimedia is optional in headless/test environments.
+    from PySide6.QtMultimedia import QMediaPlayer, QVideoSink
+except ImportError:  # pragma: no cover - depends on the installed Qt bundle
+    QMediaPlayer = None
+    QVideoSink = None
+
 from .models import Project
-from .motion import camera_state_at_time, interpolate_cursor, smooth_cursor
+from .motion import camera_state_for_cursor_mode, interpolate_cursor, smooth_cursor
 
 
 class PreviewWidget(QWidget):
     """Lightweight preview canvas for the shared project/render model.
 
-    It deliberately renders a deterministic placeholder screen when a real video
-    decoder is not available. The same camera and cursor math is used by the
-    render-plan generator, so the editor remains useful before FFmpeg is added.
+    When a recorded screen file is available, Qt's native media backend supplies
+    decoded frames. The same camera and cursor math is then applied to that
+    image. Projects without media display a clear empty-state instead of a
+    synthetic desktop that could be mistaken for the recording.
     """
 
     clicked = Signal(float, float)
@@ -24,16 +31,47 @@ class PreviewWidget(QWidget):
         super().__init__(parent)
         self.project: Project | None = None
         self.time_us = 0
+        self._video_source = ""
+        self._video_image = QImage()
+        self._player = QMediaPlayer(self) if QMediaPlayer is not None else None
+        self._sink = QVideoSink(self) if QVideoSink is not None else None
+        if self._player is not None and self._sink is not None:
+            self._player.setVideoSink(self._sink)
+            self._sink.videoFrameChanged.connect(self._on_video_frame)
+            self._player.pause()
         self.setMinimumSize(480, 270)
         self.setMouseTracking(True)
 
     def set_project(self, project: Project | None) -> None:
         self.project = project
+        source = ""
+        if project is not None:
+            source = str(next((item.get("path", "") for item in project.media if item.get("kind") == "screen"), ""))
+        if source != self._video_source:
+            self._video_source = source
+            self._video_image = QImage()
+            if self._player is not None:
+                if source and not source.startswith("synthetic://"):
+                    self._player.setSource(QUrl.fromLocalFile(source))
+                else:
+                    self._player.setSource(QUrl())
+                self._player.pause()
         self.update()
 
     def set_time(self, time_us: int) -> None:
         self.time_us = max(0, int(time_us))
+        if self._player is not None and self._video_source and not self._video_source.startswith("synthetic://"):
+            self._player.setPosition(self.time_us // 1000)
         self.update()
+
+    def _on_video_frame(self, frame) -> None:
+        try:
+            image = frame.toImage()
+        except (AttributeError, RuntimeError):
+            return
+        if not image.isNull():
+            self._video_image = image
+            self.update()
 
     def _content_rect(self) -> QRectF:
         margin = 16.0
@@ -59,10 +97,14 @@ class PreviewWidget(QWidget):
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Open or create a project")
             return
 
-        focus_u, focus_v, scale = camera_state_at_time(project.cameras, self.time_us, project.zoom_keyframes)
+        focus_u, focus_v, scale = camera_state_for_cursor_mode(
+            project.cameras,
+            project.cursor,
+            self.time_us,
+            project.zoom_keyframes,
+            project.cursor_mode,
+        )
 
-        # Synthetic desktop preview. The geometry is stable and makes camera
-        # motion visible without requiring a media decoder in the UI process.
         painter.save()
         painter.setClipRect(rect)
         content = QRectF(rect)
@@ -73,37 +115,29 @@ class PreviewWidget(QWidget):
                 rect.width() * scale,
                 rect.height() * scale,
             )
-        painter.fillRect(content, QColor("#20242b"))
-        painter.setPen(QPen(QColor("#343c48"), 1))
-        for i in range(1, 12):
-            x = content.left() + content.width() * i / 12
-            painter.drawLine(QPointF(x, content.top()), QPointF(x, content.bottom()))
-        for i in range(1, 7):
-            y = content.top() + content.height() * i / 7
-            painter.drawLine(QPointF(content.left(), y), QPointF(content.right(), y))
-
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#2f80ed"))
-        painter.drawRoundedRect(QRectF(content.left() + 28, content.top() + 28, content.width() * 0.34, 42), 8, 8)
-        painter.setBrush(QColor("#2dd4a7"))
-        painter.drawRoundedRect(QRectF(content.left() + 28, content.top() + 90, content.width() * 0.22, 130), 8, 8)
-        painter.setBrush(QColor("#f59e0b"))
-        painter.drawRoundedRect(QRectF(content.right() - content.width() * 0.31, content.top() + 90, content.width() * 0.25, 130), 8, 8)
-        painter.setPen(QColor("#f4f7fb"))
-        painter.setFont(QFont("Segoe UI", 15, QFont.Weight.DemiBold))
-        painter.drawText(QRectF(content.left() + 48, content.top() + 38, content.width() * 0.3, 24), "Screen Studio")
-        painter.setFont(QFont("Segoe UI", 10))
-        painter.drawText(QRectF(content.left() + 48, content.top() + 110, content.width() * 0.18, 24), "Preview canvas")
+        if not self._video_image.isNull():
+            painter.drawImage(content, self._video_image)
+        else:
+            painter.fillRect(content, QColor("#20242b"))
+            painter.setPen(QColor("#b8c1cc"))
+            label = "Waiting for the recorded screen frame"
+            if not self._video_source or self._video_source.startswith("synthetic://"):
+                label = "Add or record a screen video to preview it"
+            painter.drawText(content, Qt.AlignmentFlag.AlignCenter, label)
         painter.restore()
 
         cursor = interpolate_cursor(smooth_cursor(project.cursor), self.time_us)
         if cursor:
             u, v = cursor
-            x = rect.left() + u * rect.width()
-            y = rect.top() + v * rect.height()
-            if scale > 1.0:
-                x = content.left() + u * content.width()
-                y = content.top() + v * content.height()
+            if project.cursor_mode.casefold() in {"still", "follow", "cursor-follow"}:
+                x = rect.center().x()
+                y = rect.center().y()
+            else:
+                x = rect.left() + u * rect.width()
+                y = rect.top() + v * rect.height()
+                if scale > 1.0:
+                    x = content.left() + u * content.width()
+                    y = content.top() + v * content.height()
             painter.setPen(QPen(QColor("#ffffff"), 2))
             painter.setBrush(QColor(20, 20, 20, 220))
             painter.drawEllipse(QPointF(x, y), 9, 9)

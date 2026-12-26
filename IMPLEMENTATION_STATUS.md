@@ -31,6 +31,19 @@
   encoder inventory exposed to the PySide6 UI.
 - FFmpeg-free MP4 stream-copy export for an unchanged native recording. The
   older FFmpeg export command remains opt-in for compatibility.
+- Unified JSON timeline elements now back the editor tracks. Project files can
+  be imported, placed, removed, edited, nudged, and reordered from a timeline
+  context menu; a capture-session manifest records QPC-relative stream timing
+  for auto-sync.
+- The preview uses Qt's native media backend for real screen frames when a
+  playable source exists and shows an explicit empty state otherwise. Still-
+  cursor mode follows the smoothed source camera and centers the cursor.
+- A recording HUD provides pause/resume, stop, duration, and settings controls.
+  Windows requests `WDA_EXCLUDEFROMCAPTURE` for the HUD so it remains visible
+  to the operator but is excluded from WGC frames.
+- Edited projects with auto-zoom regions are routed to a transform-aware export
+  command instead of silently copying the raw MP4; the shared render plan
+  remains the contract for the future native compositor.
 
 ## Remaining native media work
 
@@ -45,5 +58,5 @@ The remaining production media work is native WASAPI system/microphone tracks
 and camera stream muxing into the Media Foundation container, plus a native
 frame compositor for smoothed cursor sprites, background/padding, and zoom
 transforms. The native capture/session boundary and device capability contracts
-are in place; transformed exports currently produce a render plan rather than
-claiming that the visual effects were baked into the MP4.
+are in place; requested camera/audio streams are currently represented in the
+session manifest until those native muxers are completed.
