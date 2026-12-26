@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 import time
 
-from PySide6.QtCore import QObject, QRectF, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QPoint, QRectF, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QCursor, QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -433,6 +433,7 @@ class RecordingHud(QWidget):
         self._started_ns = 0
         self._paused_ns = 0
         self._pause_started_ns = 0
+        self._drag_offset: QPoint | None = None
         self._timer = QTimer(self)
         self._timer.setInterval(250)
         self._timer.timeout.connect(self._update_duration)
@@ -471,6 +472,27 @@ class RecordingHud(QWidget):
             ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), 0x11)
         except (AttributeError, OSError):
             pass
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         self._timer.stop()
@@ -713,23 +735,6 @@ class ScreenStudioWindow(QMainWindow):
         overview_layout.addWidget(self.info_label)
         overview_layout.addWidget(QLabel("Camera regions"))
         overview_layout.addWidget(self.zoom_list)
-        overview_layout.addWidget(QLabel("Project files"))
-        self.project_files = QListWidget()
-        self.project_files.setMinimumHeight(90)
-        overview_layout.addWidget(self.project_files)
-        files_row = QHBoxLayout()
-        add_file_button = QPushButton("Add external file")
-        add_file_button.clicked.connect(self._add_external_file)
-        add_timeline_button = QPushButton("Add selected")
-        add_timeline_button.clicked.connect(self._add_selected_file_to_timeline)
-        files_row.addWidget(add_file_button)
-        files_row.addWidget(add_timeline_button)
-        overview_layout.addLayout(files_row)
-        sync_row = QHBoxLayout()
-        sync_button = QPushButton("Auto-sync capture files")
-        sync_button.clicked.connect(self._auto_sync_capture)
-        sync_row.addWidget(sync_button)
-        overview_layout.addLayout(sync_row)
         overview_layout.addWidget(zoom_group)
         overview_layout.addStretch(1)
 
@@ -750,24 +755,55 @@ class ScreenStudioWindow(QMainWindow):
         inspector_tabs.addTab(export_tab, "Export")
         self.inspector_tabs = inspector_tabs
 
+        self.settings_dialog = QDialog(self)
+        self.settings_dialog.setWindowTitle("Screen Studio settings")
+        self.settings_dialog.setMinimumSize(620, 560)
+        settings_layout = QVBoxLayout(self.settings_dialog)
+        settings_layout.addWidget(inspector_tabs)
+        close_settings = QPushButton("Close")
+        close_settings.clicked.connect(self.settings_dialog.close)
+        settings_layout.addWidget(close_settings)
+
         right = QWidget()
         right.setMinimumWidth(360)
-        right.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        right.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(8, 8, 8, 8)
         right_layout.setSpacing(8)
-        right_layout.addWidget(inspector_tabs)
+        files_title = QLabel("PROJECT FILES")
+        files_title.setObjectName("mutedLabel")
+        right_layout.addWidget(files_title)
+        project_label = QLabel("Recorded media and imported assets")
+        project_label.setWordWrap(True)
+        right_layout.addWidget(project_label)
+        self.project_files = QListWidget()
+        self.project_files.setObjectName("projectFilesPane")
+        self.project_files.setMinimumHeight(240)
+        right_layout.addWidget(self.project_files, 1)
+        add_file_button = QPushButton("＋ Add external file")
+        add_file_button.clicked.connect(self._add_external_file)
+        add_timeline_button = QPushButton("Add selected to timeline")
+        add_timeline_button.clicked.connect(self._add_selected_file_to_timeline)
+        sync_button = QPushButton("Auto-sync capture files")
+        sync_button.clicked.connect(self._auto_sync_capture)
+        right_layout.addWidget(add_file_button)
+        right_layout.addWidget(add_timeline_button)
+        right_layout.addWidget(sync_button)
+        open_settings_button = QPushButton("Open settings")
+        open_settings_button.clicked.connect(self._open_settings_tab)
+        right_layout.addWidget(open_settings_button)
+        right_layout.addWidget(self.info_label)
 
-        inspector_scroll = QScrollArea()
-        inspector_scroll.setMinimumWidth(380)
-        inspector_scroll.setWidgetResizable(True)
-        inspector_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        inspector_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        inspector_scroll.setWidget(right)
+        project_files_scroll = QScrollArea()
+        project_files_scroll.setMinimumWidth(380)
+        project_files_scroll.setWidgetResizable(True)
+        project_files_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        project_files_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        project_files_scroll.setWidget(right)
 
         top = QSplitter(Qt.Orientation.Horizontal)
         top.addWidget(self.preview)
-        top.addWidget(inspector_scroll)
+        top.addWidget(project_files_scroll)
         top.setChildrenCollapsible(False)
         top.setStretchFactor(0, 1)
         top.setStretchFactor(1, 0)
@@ -835,7 +871,7 @@ class ScreenStudioWindow(QMainWindow):
             button = QPushButton(label)
             button.setMinimumHeight(32)
             if tab_index >= 0:
-                button.clicked.connect(lambda _checked=False, index=tab_index: self.inspector_tabs.setCurrentIndex(index))
+                button.clicked.connect(lambda _checked=False, index=tab_index: self._open_settings_tab(index))
             else:
                 button.clicked.connect(self._show_browser)
             navigation_layout.addWidget(button)
@@ -869,6 +905,12 @@ class ScreenStudioWindow(QMainWindow):
     def _show_editor(self) -> None:
         self.page_stack.setCurrentWidget(self.editor_page)
         self.setWindowTitle(self.project.name or "Screen Studio")
+
+    def _open_settings_tab(self, index: int = 0) -> None:
+        self.inspector_tabs.setCurrentIndex(max(0, min(int(index), self.inspector_tabs.count() - 1)))
+        self.settings_dialog.show()
+        self.settings_dialog.raise_()
+        self.settings_dialog.activateWindow()
 
     def _new_from_browser(self) -> None:
         project, path = create_project()
@@ -928,6 +970,10 @@ class ScreenStudioWindow(QMainWindow):
             action.triggered.connect(callback)
             action.setShortcut(shortcut)
             file_menu.addAction(action)
+        file_menu.addSeparator()
+        project_settings = QAction("Project settings…", self)
+        project_settings.triggered.connect(lambda: self._open_settings_tab(0))
+        file_menu.addAction(project_settings)
         capture_menu = self.menuBar().addMenu("Capture")
         action = QAction("Start capture", self)
         action.triggered.connect(self._start_capture)
@@ -935,6 +981,18 @@ class ScreenStudioWindow(QMainWindow):
         action = QAction("Stop capture", self)
         action.triggered.connect(self._stop_capture)
         capture_menu.addAction(action)
+        capture_menu.addSeparator()
+        settings_action = QAction("Recording settings…", self)
+        settings_action.triggered.connect(self._open_recording_settings)
+        capture_menu.addAction(settings_action)
+        pause_action = QAction("Pause / resume recording", self)
+        pause_action.triggered.connect(self._toggle_capture_pause)
+        capture_menu.addAction(pause_action)
+        settings_menu = self.menuBar().addMenu("Settings")
+        for title, index in (("Capture", 1), ("Cursor effects", 2), ("Camera overlay", 3), ("Audio", 4), ("Captions", 5), ("Canvas", 6), ("Export", 7)):
+            settings_tab = QAction(title, self)
+            settings_tab.triggered.connect(lambda _checked=False, tab=index: self._open_settings_tab(tab))
+            settings_menu.addAction(settings_tab)
 
     def _refresh_ui(self) -> None:
         ensure_elements(self.project)
@@ -961,7 +1019,10 @@ class ScreenStudioWindow(QMainWindow):
             )
         self.project_files.clear()
         for media in self.project.media:
-            item = QListWidgetItem(f"{media.get('kind', 'media').title()}  ·  {Path(str(media.get('path', ''))).name}")
+            media_path = str(media.get("path", ""))
+            available = media_path.startswith(("native://", "synthetic://")) or Path(media_path).is_file()
+            state = "✓" if available else "requested / missing"
+            item = QListWidgetItem(f"{media.get('kind', 'media').title()}  ·  {Path(media_path).name}  [{state}]")
             item.setData(Qt.ItemDataRole.UserRole, media.get("id"))
             self.project_files.addItem(item)
         if hasattr(self, "cursor_mode_combo"):
@@ -1360,12 +1421,12 @@ class ScreenStudioWindow(QMainWindow):
             media.append({"id": "camera-1", "kind": "camera", "path": "native://camera", "device_id": camera.get("device_id", "")})
         audio_tracks = []
         if self.system_audio_checkbox.isChecked():
-            audio_tracks.append({"id": "system-audio", "kind": "system", "start_us": 0, "end_us": 1})
+            audio_tracks.append({"id": "system-audio", "kind": "system", "path": str(capture_dir / "system-audio.wav"), "start_us": 0, "end_us": 1})
         if self.microphone_checkbox.isChecked():
-            audio_tracks.append({"id": "microphone", "kind": "microphone", "start_us": 0, "end_us": 1, "device_id": self.microphone_combo.currentData() or ""})
+            audio_tracks.append({"id": "microphone", "kind": "microphone", "path": str(capture_dir / "microphone.wav"), "start_us": 0, "end_us": 1, "device_id": self.microphone_combo.currentData() or ""})
         overlays = []
         if self.webcam_enabled.isChecked():
-            overlays.append({"id": "webcam-1", "kind": "webcam", "x": 0.72, "y": 0.66, "width": float(self.webcam_scale.value()), "height": float(self.webcam_scale.value()) * 0.75, "start_us": 0, "end_us": 1, "visible": True})
+            overlays.append({"id": "webcam-1", "kind": "webcam", "asset_id": "camera-1", "x": 0.72, "y": 0.66, "width": float(self.webcam_scale.value()), "height": float(self.webcam_scale.value()) * 0.75, "start_us": 0, "end_us": 1, "visible": True})
         self.project = Project(name=self.project.name, duration_us=1, media=media, overlays=overlays, audio_tracks=audio_tracks)
         self.timeline = TimelineModel(self.project)
         self.timer.start()
@@ -1380,12 +1441,16 @@ class ScreenStudioWindow(QMainWindow):
         duration_us = max(1, (time.perf_counter_ns() - self.capture_started_ns) // 1000)
         self.timer.stop()
         project_name = self.project.name
+        configured_media = list(self.project.media)
         configured_overlays = list(self.project.overlays)
         configured_audio = list(self.project.audio_tracks)
         request = self.capture_request
         try:
             self.project = self.capture_engine.stop(self.capture_request, duration_us)
             self.project.name = project_name
+            for media in configured_media:
+                if not any(str(item.get("id")) == str(media.get("id")) for item in self.project.media):
+                    self.project.media.append(media)
             self.project.overlays = configured_overlays
             self.project.audio_tracks = [
                 {**track, "end_us": self.project.duration_us} for track in configured_audio
@@ -1415,6 +1480,12 @@ class ScreenStudioWindow(QMainWindow):
                 duration_us=self.project.duration_us,
                 streams=streams,
             )
+            self.project.media.append({"id": "capture-manifest", "kind": "auto-sync", "path": str(self.capture_manifest_path)})
+            for track in self.project.audio_tracks:
+                if not any(str(item.get("id")) == str(track.get("id")) for item in self.project.media):
+                    self.project.media.append({"id": track.get("id"), "kind": track.get("kind", "audio"), "path": track.get("path", "")})
+            if self.project_path is not None:
+                self.project.save_atomic(self.project_path)
             self.timeline = TimelineModel(self.project)
             self.statusBar().showMessage(f"Capture complete: {self.project.duration_us / 1_000_000:.2f}s")
         except Exception as exc:  # noqa: BLE001 - surface backend errors in UI

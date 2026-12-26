@@ -34,17 +34,20 @@ def _camera_filter(project: Project) -> str | None:
     """
     if not project.cameras and not project.zoom_keyframes:
         return None
+    # Commas are expression separators for FFmpeg but also filtergraph
+    # separators. They must be escaped inside crop/if/min/max expressions.
+    comma = r"\,"
     scale_expr, focus_u, focus_v = "1", "0.5", "0.5"
     for region in sorted(project.cameras, key=lambda item: item.start_us):
         start = max(0.0, region.start_us / 1_000_000)
         end = max(start, region.end_us / 1_000_000)
-        scale_expr = f"if(between(t,{start:.6f},{end:.6f}),{region.scale:.6f},{scale_expr})"
-        focus_u = f"if(between(t,{start:.6f},{end:.6f}),{region.u:.6f},{focus_u})"
-        focus_v = f"if(between(t,{start:.6f},{end:.6f}),{region.v:.6f},{focus_v})"
+        scale_expr = f"if(between(t{comma}{start:.6f}{comma}{end:.6f}){comma}{region.scale:.6f}{comma}{scale_expr})"
+        focus_u = f"if(between(t{comma}{start:.6f}{comma}{end:.6f}){comma}{region.u:.6f}{comma}{focus_u})"
+        focus_v = f"if(between(t{comma}{start:.6f}{comma}{end:.6f}){comma}{region.v:.6f}{comma}{focus_v})"
     crop_w = f"iw/({scale_expr})"
     crop_h = f"ih/({scale_expr})"
-    crop_x = f"max(0,min(iw-{crop_w},({focus_u})*iw-{crop_w}/2))"
-    crop_y = f"max(0,min(ih-{crop_h},({focus_v})*ih-{crop_h}/2))"
+    crop_x = f"max(0{comma}min(iw-{crop_w}{comma}({focus_u})*iw-{crop_w}/2))"
+    crop_y = f"max(0{comma}min(ih-{crop_h}{comma}({focus_v})*ih-{crop_h}/2))"
     canvas = project.style.get("canvas", {})
     width = int(canvas.get("width", 1920))
     height = int(canvas.get("height", 1080))

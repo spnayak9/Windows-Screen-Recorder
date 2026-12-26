@@ -48,6 +48,7 @@ class ExportTests(unittest.TestCase):
             command = build_ffmpeg_command(project, Path(directory) / "export.mp4", "ffmpeg")
             self.assertIn("-vf", command)
             self.assertIn("crop=", command[command.index("-vf") + 1])
+            self.assertIn(r"\,", command[command.index("-vf") + 1])
 
 
 if __name__ == "__main__":

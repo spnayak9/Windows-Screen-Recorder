@@ -33,6 +33,9 @@ class UserInterfaceTests(unittest.TestCase):
             self.assertTrue(window.stop_button.isEnabled() is False)
             self.assertEqual(len(window.findChildren(QScrollArea)), 1)
             self.assertGreaterEqual(window.findChildren(QScrollArea)[0].minimumWidth(), 380)
+            self.assertTrue(window.project_files.isEnabled())
+            self.assertTrue(window.settings_dialog.isHidden())
+            self.assertTrue(window.hud.isHidden())
         finally:
             window.close()
             self.app.processEvents()

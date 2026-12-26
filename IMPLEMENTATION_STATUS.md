@@ -44,6 +44,12 @@
 - Edited projects with auto-zoom regions are routed to a transform-aware export
   command instead of silently copying the raw MP4; the shared render plan
   remains the contract for the future native compositor.
+- The editor's right pane is now dedicated to project files, including recorded
+  screen media, requested auxiliary streams, the capture sync manifest, import,
+  timeline placement, and Auto-sync. Capture/cursor/camera/audio/canvas/export
+  configuration lives in a separate settings window reachable from File,
+  Capture, Settings, and the editor navigation.
+- The recording HUD can be dragged by its title area while recording.
 
 ## Remaining native media work
 
