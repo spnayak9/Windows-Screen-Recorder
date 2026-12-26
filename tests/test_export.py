@@ -84,6 +84,28 @@ class ExportTests(unittest.TestCase):
             self.assertTrue(result.warnings)
             self.assertEqual(calls[0][8], [])
 
+    def test_native_render_publishes_only_a_complete_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "capture.mp4"
+            source.write_bytes(b"native-mp4-placeholder")
+            project = demo_project()
+            project.media = [{"id": "screen-1", "kind": "screen", "path": str(source)}]
+            project.cameras = [CameraRegion(0, 1_000_000)]
+            fake_module = type("Native", (), {})()
+
+            def fake_export(*args):
+                Path(args[1]).write_bytes(b"complete-native-render")
+
+            fake_module.export_video_with_zoom = fake_export
+            output = root / "export.mp4"
+            output.write_bytes(b"old-complete-export")
+            with patch("screen_studio.export.native_available", return_value=True), patch("screen_studio.export._module", return_value=fake_module):
+                result = export_project(project, output)
+            self.assertEqual(result.backend, "native-render")
+            self.assertEqual(output.read_bytes(), b"complete-native-render")
+            self.assertFalse(list(root.glob("*.partial.mp4")))
+
 
 if __name__ == "__main__":
     unittest.main()

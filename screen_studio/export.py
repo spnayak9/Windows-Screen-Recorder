@@ -8,8 +8,10 @@ project with edits is decoded, transformed, and encoded by the compiled
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Any
 
 from .models import Project
@@ -143,11 +145,36 @@ def export_project(project: Project, output_path: str | Path) -> ExportResult:
         or any(str(item.get("kind", "")).casefold() in {"autozoom", "zoom"} for item in project.elements)
         or bool(project.audio_tracks)
     )
-    if not edited:
-        shutil.copyfile(source, output)
-        return ExportResult(output, plan_path, "native-copy", ())
-
-    warnings = _native_transform(project, source, output)
-    if not output.is_file() or output.stat().st_size == 0:
-        raise RuntimeError("Native Media Foundation renderer returned without creating a valid output file.")
-    return ExportResult(output, plan_path, "native-render", (), warnings)
+    # Write beside the destination and atomically publish only a complete MP4.
+    # This prevents a decoder/player from opening a partially finalized file
+    # when export fails or when the destination already exists.
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{output.stem}.screenstudio-",
+        suffix=".partial.mp4",
+        dir=output.parent,
+    )
+    os.close(fd)
+    temporary = Path(temporary_name)
+    try:
+        if not edited:
+            shutil.copyfile(source, temporary)
+            warnings: tuple[str, ...] = ()
+            backend = "native-copy"
+        else:
+            warnings = _native_transform(project, source, temporary)
+            backend = "native-render"
+        if not temporary.is_file() or temporary.stat().st_size == 0:
+            raise RuntimeError("Native Media Foundation renderer returned without creating a valid output file.")
+        try:
+            os.replace(temporary, output)
+        except PermissionError as exc:
+            raise RuntimeError(
+                f"Could not finalize export because the destination is locked: {output}. "
+                "Close the file in Media Player or another application and export again."
+            ) from exc
+        return ExportResult(output, plan_path, backend, (), warnings)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal, QUrl
@@ -34,8 +35,10 @@ class PreviewWidget(QWidget):
         self._display_time_us = 0
         self._requested_time_us = 0
         self._video_source = ""
+        self._video_file_available = False
         self._video_image = QImage()
         self._camera_source = ""
+        self._camera_file_available = False
         self._camera_image = QImage()
         self._pause_video_after_frame = False
         self._pause_camera_after_frame = False
@@ -65,29 +68,53 @@ class PreviewWidget(QWidget):
         if project is not None:
             camera_media = next((item for item in project.media if item.get("kind") == "camera"), None)
             camera_source = str(camera_media.get("path", "")) if camera_media else ""
-        if source != self._video_source:
+        source_is_file = bool(source) and not source.startswith("synthetic://")
+        source_file_available = bool(source_is_file and Path(source).is_file())
+        # A capture registers its eventual output path before recording starts.
+        # Reload when that same path becomes a real file after stop; otherwise
+        # QMediaPlayer keeps the initial "Could not open file" state forever.
+        reload_video = (
+            source != self._video_source
+            or (source_file_available and not self._video_file_available)
+            or (source_file_available and bool(self._video_error))
+        )
+        if reload_video:
             self._video_source = source
+            self._video_file_available = source_file_available
             self._video_image = QImage()
             self._video_error = ""
             if self._player is not None:
-                if source and not source.startswith("synthetic://"):
-                    self._player.setSource(QUrl.fromLocalFile(source))
+                if source_is_file and source_file_available:
+                    self._player.stop()
+                    self._player.setSource(QUrl.fromLocalFile(str(Path(source).resolve())))
                     self._pause_video_after_frame = True
                     self._player.play()
                 else:
                     self._player.setSource(QUrl())
                     self._player.pause()
-        if camera_source != self._camera_source:
+        elif source == self._video_source:
+            self._video_file_available = source_file_available
+        camera_is_file = bool(camera_source) and not camera_source.startswith(("synthetic://", "native://"))
+        camera_file_available = bool(camera_is_file and Path(camera_source).is_file())
+        reload_camera = (
+            camera_source != self._camera_source
+            or (camera_file_available and not self._camera_file_available)
+        )
+        if reload_camera:
             self._camera_source = camera_source
+            self._camera_file_available = camera_file_available
             self._camera_image = QImage()
             if self._camera_player is not None:
-                if camera_source and not camera_source.startswith(("synthetic://", "native://")):
-                    self._camera_player.setSource(QUrl.fromLocalFile(camera_source))
+                if camera_is_file and camera_file_available:
+                    self._camera_player.stop()
+                    self._camera_player.setSource(QUrl.fromLocalFile(str(Path(camera_source).resolve())))
                     self._pause_camera_after_frame = True
                     self._camera_player.play()
                 else:
                     self._camera_player.setSource(QUrl())
                     self._camera_player.pause()
+        elif camera_source == self._camera_source:
+            self._camera_file_available = camera_file_available
         self.update()
 
     def set_time(self, time_us: int) -> None:
@@ -132,7 +159,8 @@ class PreviewWidget(QWidget):
 
     def _on_video_error(self, error) -> None:
         if self._player is not None:
-            self._video_error = self._player.errorString() or str(error)
+            detail = self._player.errorString() or str(error)
+            self._video_error = f"{detail} ({self._video_source})"
             self.update()
 
     def _on_camera_frame(self, frame) -> None:
@@ -198,6 +226,8 @@ class PreviewWidget(QWidget):
             label = "Waiting for the recorded screen frame"
             if not self._video_source or self._video_source.startswith("synthetic://"):
                 label = "Add or record a screen video to preview it"
+            elif not self._video_file_available:
+                label = "Waiting for the recorded screen file"
             elif self._video_error:
                 label = f"Preview decoder error: {self._video_error}"
             painter.drawText(content, Qt.AlignmentFlag.AlignCenter, label)
