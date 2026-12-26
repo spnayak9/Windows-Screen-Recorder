@@ -47,6 +47,16 @@ The application does not invoke an external media process. Recording, camera
 capture, audio capture, decoding, zoom compositing, and MP4 encoding use native
 Windows APIs exposed by `capture_engine.pyd`.
 
+After capture, files are listed in the editor's **Project Files** pane under
+media categories and `Capture N` groups. Nothing is added to the timeline
+automatically. Use a file's context menu, **Add selected to timeline**, or a
+track's `+` button to place it at the start, end, or playhead. Use the
+`capture.timeline.json` context action or **Auto-sync capture files** to add
+available streams at their recorded synchronized offsets. Timeline blocks can
+be dragged and edited from their context menu. If a requested camera sidecar
+was not produced, export skips that optional overlay and reports a warning
+instead of failing the whole screen export.
+
 ## Headless commands
 
 Create a project and render plan without opening a window:

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import time
+from uuid import uuid4
 
 from PySide6.QtCore import QObject, QPoint, QRectF, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QCursor, QFont
@@ -35,6 +36,8 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStatusBar,
     QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -71,20 +74,38 @@ class TimelineWidget(QWidget):
     playheadChanged = Signal(int)
     elementSelected = Signal(str)
     contextAction = Signal(str, str)
+    addRequested = Signal(str, int)
+    elementMoved = Signal(str, int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.project: Project | None = None
         self.time_us = 0
         self.selected_element_id = ""
+        self._drag_element_id = ""
+        self._drag_offset_us = 0
+        self._dragging = False
+        self._element_rects: dict[str, QRectF] = {}
         self.setMinimumHeight(220)
         self.setMouseTracking(True)
 
     def set_project(self, project: Project | None) -> None:
         self.project = project
-        if project is not None:
-            ensure_elements(project)
         self.update()
+
+    @staticmethod
+    def _track_rows() -> dict[str, int]:
+        return {"video": 42, "camera": 76, "audio": 110, "zoom": 144, "captions": 178}
+
+    def _timeline_bounds(self) -> tuple[float, float]:
+        return 38.0, float(max(40, self.width() - 34))
+
+    def _time_at_x(self, x: float) -> int:
+        if not self.project or self.project.duration_us <= 0:
+            return 0
+        left, right = self._timeline_bounds()
+        ratio = min(1.0, max(0.0, (x - left) / max(1.0, right - left)))
+        return round(ratio * self.project.duration_us)
 
     def set_time(self, time_us: int) -> None:
         self.time_us = max(0, int(time_us))
@@ -100,7 +121,7 @@ class TimelineWidget(QWidget):
             painter.setPen(QColor("#9aa5b1"))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Timeline is empty")
             return
-        left, right = 12.0, float(self.width() - 12)
+        left, right = self._timeline_bounds()
         ruler_y = 22.0
         painter.setPen(QPen(QColor("#697586"), 1))
         duration = float(project.duration_us)
@@ -137,40 +158,23 @@ class TimelineWidget(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
         else:
             self._element_rects = {}
-        painter.setBrush(QColor(track_color["VIDEO"]))
-        if not elements:
-            for clip in project.clips:
-                start = left + (right - left) * clip.timeline_in_us / duration
-                end = left + (right - left) * clip.timeline_out_us / duration
-                painter.drawRoundedRect(start, track_y["VIDEO"], max(4.0, end - start), 26, 4, 4)
-        painter.setBrush(QColor(track_color["CAMERA"]))
-        for overlay in project.overlays:
-            if overlay.get("kind") != "webcam":
-                continue
-            start = left + (right - left) * int(overlay.get("start_us", 0)) / duration
-            end = left + (right - left) * int(overlay.get("end_us", project.duration_us)) / duration
-            painter.drawRoundedRect(start, track_y["CAMERA"], max(4.0, end - start), 24, 4, 4)
-        painter.setBrush(QColor(track_color["AUDIO"]))
-        for track in project.audio_tracks:
-            start = left + (right - left) * int(track.get("start_us", 0)) / duration
-            end = left + (right - left) * int(track.get("end_us", project.duration_us)) / duration
-            painter.drawRoundedRect(start, track_y["AUDIO"], max(4.0, end - start), 24, 4, 4)
-        painter.setBrush(QColor(track_color["ZOOM"]))
-        for region in project.cameras:
-            start = left + (right - left) * region.start_us / duration
-            end = left + (right - left) * region.end_us / duration
-            painter.drawRoundedRect(start, track_y["ZOOM"], max(3.0, end - start), 24, 3, 3)
-        painter.setBrush(QColor(track_color["CAPTIONS"]))
-        for caption in project.captions:
-            start = left + (right - left) * int(caption.get("start_us", 0)) / duration
-            end = left + (right - left) * int(caption.get("end_us", project.duration_us)) / duration
-            painter.drawRoundedRect(start, track_y["CAPTIONS"], max(4.0, end - start), 22, 3, 3)
+        # Every track exposes explicit insertion controls. They never mutate
+        # the project by themselves; the editor opens a category-aware menu.
+        for label, y in track_y.items():
+            for x in (8.0, float(self.width() - 30)):
+                button_rect = QRectF(x, y + 3, 22, 18)
+                painter.setBrush(QColor("#242c36"))
+                painter.setPen(QPen(QColor("#465466"), 1))
+                painter.drawRoundedRect(button_rect, 4, 4)
+                painter.setPen(QColor("#c7d0db"))
+                painter.drawText(button_rect, Qt.AlignmentFlag.AlignCenter, "+")
+                painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor("#ef4444"))
         playhead_x = left + (right - left) * min(duration, self.time_us) / duration
         painter.drawRect(playhead_x - 1, 28, 2, 180)
         painter.setPen(QColor("#c7d0db"))
         for label, y in track_y.items():
-            painter.drawText(12, y + 18, label)
+            painter.drawText(36, y + 18, label)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API name
         if event.button() == Qt.MouseButton.RightButton:
@@ -208,15 +212,48 @@ class TimelineWidget(QWidget):
                 self.contextAction.emit("back", element_id)
             return
         if self.project and self.project.duration_us > 0 and event.button() == Qt.MouseButton.LeftButton:
+            track_rows = self._track_rows()
+            for track, y in track_rows.items():
+                if QRectF(8, y + 3, 22, 18).contains(event.position()):
+                    self.addRequested.emit(track, 0)
+                    return
+                if QRectF(self.width() - 30, y + 3, 22, 18).contains(event.position()):
+                    self.addRequested.emit(track, self.project.duration_us)
+                    return
             element_id = self._element_at(event.position().x(), event.position().y())
             if element_id:
                 self.selected_element_id = element_id
                 self.elementSelected.emit(element_id)
+                element = next((item for item in self.project.elements if str(item.get("id")) == element_id), None)
+                if element is not None:
+                    self._drag_element_id = element_id
+                    self._drag_offset_us = self._time_at_x(event.position().x()) - int(element.get("start_us", 0))
+                    self._dragging = False
                 self.update()
-            left, right = 12.0, float(self.width() - 12)
-            ratio = min(1.0, max(0.0, (event.position().x() - left) / max(1.0, right - left)))
-            self.playheadChanged.emit(round(ratio * self.project.duration_us))
+            else:
+                self.playheadChanged.emit(self._time_at_x(event.position().x()))
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if self.project and self._drag_element_id:
+            element = next((item for item in self.project.elements if str(item.get("id")) == self._drag_element_id), None)
+            if element is not None and event.buttons() & Qt.MouseButton.LeftButton:
+                start = max(0, self._time_at_x(event.position().x()) - self._drag_offset_us)
+                duration = max(1, int(element.get("end_us", start + 1)) - int(element.get("start_us", 0)))
+                element["start_us"] = start
+                element["end_us"] = start + duration
+                self._dragging = True
+                self.update()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_element_id:
+            element = next((item for item in (self.project.elements if self.project else []) if str(item.get("id")) == self._drag_element_id), None)
+            if element is not None and self._dragging:
+                self.elementMoved.emit(self._drag_element_id, int(element.get("start_us", 0)))
+            self._drag_element_id = ""
+            self._dragging = False
+        super().mouseReleaseEvent(event)
 
     def _element_at(self, x: float, y: float) -> str | None:
         for element_id, rect in getattr(self, "_element_rects", {}).items():
@@ -509,6 +546,9 @@ class ScreenStudioWindow(QMainWindow):
         self.capture_engine = None
         self.capture_request: CaptureRequest | None = None
         self.capture_started_ns = 0
+        self.capture_started_utc: datetime | None = None
+        self.capture_id = ""
+        self.capture_index = 0
         self.capture_settings: dict[str, object] = {"width": 1920, "height": 1080, "fps": 60, "container": "mp4"}
         self._capture_paused = False
         self.capture_manifest_path: Path | None = None
@@ -565,6 +605,8 @@ class ScreenStudioWindow(QMainWindow):
         self.timeline_view = TimelineWidget()
         self.timeline_view.playheadChanged.connect(self._set_time)
         self.timeline_view.contextAction.connect(self._timeline_context_action)
+        self.timeline_view.addRequested.connect(self._timeline_add_at)
+        self.timeline_view.elementMoved.connect(self._timeline_element_moved)
         self.timeline_view.elementSelected.connect(self._select_element)
         self.time_slider = QSlider(Qt.Orientation.Horizontal)
         self.time_slider.setRange(0, 10_000_000)
@@ -776,9 +818,13 @@ class ScreenStudioWindow(QMainWindow):
         project_label = QLabel("Recorded media and imported assets")
         project_label.setWordWrap(True)
         right_layout.addWidget(project_label)
-        self.project_files = QListWidget()
+        self.project_files = QTreeWidget()
         self.project_files.setObjectName("projectFilesPane")
         self.project_files.setMinimumHeight(240)
+        self.project_files.setHeaderHidden(True)
+        self.project_files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.project_files.customContextMenuRequested.connect(self._project_files_context_menu)
+        self.project_files.itemDoubleClicked.connect(lambda item, _column: self._place_project_file(item, self.time_slider.value()))
         right_layout.addWidget(self.project_files, 1)
         add_file_button = QPushButton("＋ Add external file")
         add_file_button.clicked.connect(self._add_external_file)
@@ -995,7 +1041,6 @@ class ScreenStudioWindow(QMainWindow):
             settings_menu.addAction(settings_tab)
 
     def _refresh_ui(self) -> None:
-        ensure_elements(self.project)
         self.preview.set_project(self.project)
         self.timeline_view.set_project(self.project)
         self.time_slider.setRange(0, max(1, self.project.duration_us))
@@ -1018,13 +1063,7 @@ class ScreenStudioWindow(QMainWindow):
                 )
             )
         self.project_files.clear()
-        for media in self.project.media:
-            media_path = str(media.get("path", ""))
-            available = media_path.startswith(("native://", "synthetic://")) or Path(media_path).is_file()
-            state = "✓" if available else "requested / missing"
-            item = QListWidgetItem(f"{media.get('kind', 'media').title()}  ·  {Path(media_path).name}  [{state}]")
-            item.setData(Qt.ItemDataRole.UserRole, media.get("id"))
-            self.project_files.addItem(item)
+        self._populate_project_files()
         if hasattr(self, "cursor_mode_combo"):
             index = self.cursor_mode_combo.findData(self.project.cursor_mode)
             if index >= 0:
@@ -1046,7 +1085,7 @@ class ScreenStudioWindow(QMainWindow):
 
     def _timeline_context_action(self, action: str, element_id: str) -> None:
         if action == "add":
-            self._add_external_file(add_to_timeline=True)
+            self._add_external_file(add_to_timeline=False)
             return
         element = next((item for item in self.project.elements if str(item.get("id")) == element_id), None)
         if element is None:
@@ -1083,35 +1122,204 @@ class ScreenStudioWindow(QMainWindow):
         self.project.duration_us = max(self.project.duration_us, max((int(item.get("end_us", 0)) for item in self.project.elements), default=1))
         self._refresh_ui()
 
+    def _timeline_element_moved(self, element_id: str, start_us: int) -> None:
+        element = next((item for item in self.project.elements if str(item.get("id")) == element_id), None)
+        if element is not None:
+            self.statusBar().showMessage(f"Moved {element.get('label', 'element')} to {start_us / 1_000_000:.2f}s")
+            self._refresh_ui()
+
+    @staticmethod
+    def _media_category(media: dict) -> str:
+        kind = str(media.get("kind", "media")).casefold()
+        if kind == "auto-sync":
+            return "Auto-sync"
+        if kind in {"autozoom", "zoom"}:
+            return "Auto-zoom"
+        if kind in {"camera", "webcam"}:
+            return "Camera"
+        if kind in {"audio", "system", "microphone"}:
+            return "Audio"
+        if kind in {"screen", "video"}:
+            return "Screen"
+        return "Imported files"
+
+    @staticmethod
+    def _media_capture_label(media: dict) -> str:
+        label = str(media.get("capture_label", "")).strip()
+        if label:
+            return label
+        index = media.get("capture_index")
+        return f"Capture {index}" if index is not None else "Imported files"
+
+    def _populate_project_files(self) -> None:
+        categories: dict[str, QTreeWidgetItem] = {}
+        groups: dict[tuple[str, str], QTreeWidgetItem] = {}
+        for media in self.project.media:
+            category_name = self._media_category(media)
+            category = categories.get(category_name)
+            if category is None:
+                category = QTreeWidgetItem([category_name])
+                category.setData(0, Qt.ItemDataRole.UserRole, None)
+                self.project_files.addTopLevelItem(category)
+                categories[category_name] = category
+            group_name = self._media_capture_label(media)
+            group_key = (category_name, group_name)
+            group = groups.get(group_key)
+            if group is None:
+                group = QTreeWidgetItem([group_name])
+                group.setData(0, Qt.ItemDataRole.UserRole, None)
+                category.addChild(group)
+                groups[group_key] = group
+            media_path = str(media.get("path", ""))
+            available = media_path.startswith(("native://", "synthetic://")) or Path(media_path).is_file()
+            state = "✓" if available else "requested / missing"
+            name = Path(media_path).name if media_path else str(media.get("kind", "media"))
+            item = QTreeWidgetItem([f"{name}  [{state}]"])
+            item.setData(0, Qt.ItemDataRole.UserRole, media.get("id"))
+            item.setToolTip(0, media_path)
+            group.addChild(item)
+        self.project_files.expandAll()
+
+    def _media_from_tree_item(self, item: QTreeWidgetItem | None) -> dict | None:
+        if item is None:
+            return None
+        asset_id = item.data(0, Qt.ItemDataRole.UserRole)
+        if not asset_id:
+            return None
+        return next((media for media in self.project.media if str(media.get("id")) == str(asset_id)), None)
+
+    def _project_files_context_menu(self, position) -> None:
+        item = self.project_files.itemAt(position)
+        media = self._media_from_tree_item(item)
+        if media is None:
+            return
+        menu = QMenu(self)
+        add_playhead = menu.addAction("Add at playhead")
+        add_start = menu.addAction("Add at timeline start")
+        add_end = menu.addAction("Add at timeline end")
+        menu.addSeparator()
+        if str(media.get("kind", "")).casefold() == "auto-sync":
+            sync_action = menu.addAction("Auto-sync this capture")
+        else:
+            sync_action = None
+        chosen = menu.exec(self.project_files.viewport().mapToGlobal(position))
+        if chosen is add_playhead:
+            self._place_project_file(item, self.time_slider.value())
+        elif chosen is add_start:
+            self._place_project_file(item, 0)
+        elif chosen is add_end:
+            self._place_project_file(item, self.project.duration_us)
+        elif sync_action is not None and chosen is sync_action:
+            self._auto_sync_manifest(Path(str(media.get("path", ""))))
+
     def _add_external_file(self, add_to_timeline: bool = False) -> None:
         filename, _ = QFileDialog.getOpenFileName(self, "Add media to project", "", "Media files (*.mp4 *.mov *.mkv *.webm *.wav *.mp3 *.m4a *.png *.jpg);;All files (*.*)")
         if filename:
-            self._add_media_path(Path(filename), add_to_timeline)
+            self._add_media_path(Path(filename), add_to_timeline, self.time_slider.value())
 
-    def _add_media_path(self, path: Path, add_to_timeline: bool = True) -> None:
+    def _add_media_path(self, path: Path, add_to_timeline: bool = False, start_us: int | None = None) -> None:
         resolved = str(path.resolve())
         asset_id = resolved
         kind = kind_for_path(path)
         if not any(str(item.get("path")) == resolved for item in self.project.media):
-            self.project.media.append({"id": asset_id, "kind": kind, "path": resolved})
-        if add_to_timeline and not any(str(item.get("asset_id")) == asset_id for item in self.project.elements):
-            start = 0 if kind in {"video", "image"} else 0
-            end = max(self.project.duration_us, 5_000_000) if kind in {"video", "audio"} else max(self.project.duration_us, 2_000_000)
-            self.project.elements.append(make_element(asset_id, kind, start, end, label=path.name))
-            self.project.duration_us = max(self.project.duration_us, end)
-            if kind == "video" and not any(item.get("kind") == "screen" for item in self.project.media):
-                self.project.media[-1]["kind"] = "screen"
+            self.project.media.append({"id": asset_id, "kind": kind, "path": resolved, "capture_label": "Imported files"})
+        if add_to_timeline:
+            self._place_media_on_timeline(asset_id, self.time_slider.value() if start_us is None else start_us)
         self._refresh_ui()
-        self.statusBar().showMessage(f"Added {path.name} to project files")
+        self.statusBar().showMessage(f"Added {path.name} to project files; timeline placement is explicit")
 
     def _add_selected_file_to_timeline(self) -> None:
         item = self.project_files.currentItem()
-        if item is None:
+        self._place_project_file(item, self.time_slider.value())
+
+    def _media_duration_us(self, media: dict) -> int:
+        start = int(media.get("start_us", 0) or 0)
+        end = int(media.get("end_us", 0) or 0)
+        if end > start:
+            return end - start
+        return max(1_000_000, min(max(1, self.project.duration_us), 5_000_000))
+
+    def _place_media_on_timeline(self, asset_id: str, start_us: int, track: str | None = None) -> bool:
+        media = next((entry for entry in self.project.media if str(entry.get("id")) == str(asset_id)), None)
+        if media is None:
+            return False
+        kind = str(media.get("kind", "video")).casefold()
+        if kind == "auto-sync":
+            return False
+        path = str(media.get("path", ""))
+        if path and not path.startswith(("native://", "synthetic://")) and not Path(path).is_file():
+            self.statusBar().showMessage(f"Cannot add missing file: {path}")
+            return False
+        element_kind = "autozoom" if kind in {"autozoom", "zoom"} else kind
+        duration = self._media_duration_us(media)
+        start = max(0, int(start_us))
+        self.project.elements.append(
+            make_element(
+                str(asset_id),
+                element_kind,
+                start,
+                start + duration,
+                track=track or track_for_kind(element_kind),
+                label=Path(path).name if path else str(media.get("kind", "media")).title(),
+                source_in_us=int(media.get("start_us", 0) or 0),
+                source_out_us=int(media.get("end_us", duration) or duration),
+            )
+        )
+        self.project.duration_us = max(self.project.duration_us, start + duration)
+        return True
+
+    def _place_project_file(self, item: QTreeWidgetItem | None, start_us: int, track: str | None = None) -> None:
+        media = self._media_from_tree_item(item)
+        if media is None:
             return
-        asset_id = item.data(Qt.ItemDataRole.UserRole)
-        media = next((entry for entry in self.project.media if entry.get("id") == asset_id), None)
-        if media:
-            self._add_media_path(Path(str(media.get("path", ""))), add_to_timeline=True)
+        if str(media.get("kind", "")).casefold() == "auto-sync":
+            self._auto_sync_manifest(Path(str(media.get("path", ""))))
+            return
+        if self._place_media_on_timeline(str(media.get("id")), start_us, track):
+            self._refresh_ui()
+            self.statusBar().showMessage(f"Added {Path(str(media.get('path', 'media'))).name} at {start_us / 1_000_000:.2f}s")
+
+    def _timeline_add_at(self, track: str, start_us: int) -> None:
+        menu = QMenu(self)
+        grouped: dict[str, QMenu] = {}
+        for media in self.project.media:
+            kind = str(media.get("kind", "")).casefold()
+            if kind == "auto-sync":
+                continue
+            category = self._media_category(media)
+            submenu = grouped.get(category)
+            if submenu is None:
+                submenu = menu.addMenu(category)
+                grouped[category] = submenu
+            action = submenu.addAction(Path(str(media.get("path", media.get("id", "media")))).name)
+            action.setData(str(media.get("id")))
+        sync_files = [media for media in self.project.media if str(media.get("kind", "")).casefold() == "auto-sync"]
+        if sync_files:
+            menu.addSeparator()
+            sync_menu = menu.addMenu("Auto-sync")
+            for media in sync_files:
+                action = sync_menu.addAction(Path(str(media.get("path", "capture.timeline.json"))).name)
+                action.setData(str(media.get("id")))
+        chosen = menu.exec(QCursor.pos())
+        if chosen is None:
+            return
+        asset_id = chosen.data()
+        media = next((entry for entry in self.project.media if str(entry.get("id")) == str(asset_id)), None)
+        if media and str(media.get("kind", "")).casefold() == "auto-sync":
+            self._auto_sync_manifest(Path(str(media.get("path", ""))))
+        elif asset_id and self._place_media_on_timeline(str(asset_id), start_us, track):
+            self._refresh_ui()
+
+    def _auto_sync_manifest(self, path: Path) -> None:
+        if not path.is_file():
+            QMessageBox.warning(self, "Auto-sync unavailable", f"The capture manifest does not exist:\n{path}")
+            return
+        try:
+            count = auto_sync_project(self.project, path)
+            self._refresh_ui()
+            self.statusBar().showMessage(f"Auto-sync added {count} available capture stream(s)")
+        except (OSError, ValueError, TypeError) as exc:
+            QMessageBox.critical(self, "Auto-sync failed", str(exc))
 
     def _auto_sync_capture(self) -> None:
         path = self.capture_manifest_path
@@ -1120,12 +1328,7 @@ class ScreenStudioWindow(QMainWindow):
             if not filename:
                 return
             path = Path(filename)
-        try:
-            count = auto_sync_project(self.project, path)
-            self._refresh_ui()
-            self.statusBar().showMessage(f"Auto-sync added {count} available capture stream(s)")
-        except (OSError, ValueError, TypeError) as exc:
-            QMessageBox.critical(self, "Auto-sync failed", str(exc))
+        self._auto_sync_manifest(path)
 
     def _open_recording_settings(self) -> None:
         dialog = RecordingSettingsDialog(self, self)
@@ -1415,15 +1618,27 @@ class ScreenStudioWindow(QMainWindow):
             QMessageBox.critical(self, "Capture failed", str(exc))
             return
         self.capture_started_ns = time.perf_counter_ns()
+        self.capture_started_utc = datetime.now(timezone.utc)
+        self.capture_id = str(uuid4())
+        self.capture_index = 1 + max(
+            [int(item.get("capture_index", 0) or 0) for item in self.project.media if item.get("capture_index") is not None] or [0]
+        )
         self._capture_paused = False
-        media = [{"id": "screen-1", "kind": "screen", "path": str(output_file)}]
+        capture_meta = {
+            "capture_id": self.capture_id,
+            "capture_index": self.capture_index,
+            "capture_label": f"Capture {self.capture_index}",
+            "start_us": 0,
+            "end_us": 1,
+        }
+        media = [{"id": "screen-1", "kind": "screen", "path": str(output_file), **capture_meta}]
         if self.webcam_enabled.isChecked() and isinstance(camera, dict):
-            media.append({"id": "camera-1", "kind": "camera", "path": str(capture_dir / "camera.mp4"), "device_id": camera.get("device_id", ""), "requested": True})
+            media.append({"id": "camera-1", "kind": "camera", "path": str(capture_dir / "camera.mp4"), "device_id": camera.get("device_id", ""), "requested": True, **capture_meta})
         audio_tracks = []
         if self.system_audio_checkbox.isChecked():
-            audio_tracks.append({"id": "system-audio", "kind": "system", "path": str(capture_dir / "system-audio.wav"), "start_us": 0, "end_us": 1})
+            audio_tracks.append({"id": "system-audio", "kind": "system", "path": str(capture_dir / "system-audio.wav"), **capture_meta})
         if self.microphone_checkbox.isChecked():
-            audio_tracks.append({"id": "microphone", "kind": "microphone", "path": str(capture_dir / "microphone.wav"), "start_us": 0, "end_us": 1, "device_id": self.microphone_combo.currentData() or ""})
+            audio_tracks.append({"id": "microphone", "kind": "microphone", "path": str(capture_dir / "microphone.wav"), "device_id": self.microphone_combo.currentData() or "", **capture_meta})
         overlays = []
         if self.webcam_enabled.isChecked():
             overlays.append({"id": "webcam-1", "kind": "webcam", "asset_id": "camera-1", "x": 0.72, "y": 0.66, "width": float(self.webcam_scale.value()), "height": float(self.webcam_scale.value()) * 0.75, "start_us": 0, "end_us": 1, "visible": True})
@@ -1449,8 +1664,11 @@ class ScreenStudioWindow(QMainWindow):
             self.project = self.capture_engine.stop(self.capture_request, duration_us)
             self.project.name = project_name
             for media in configured_media:
-                if not any(str(item.get("id")) == str(media.get("id")) for item in self.project.media):
+                existing = next((item for item in self.project.media if str(item.get("id")) == str(media.get("id"))), None)
+                if existing is None:
                     self.project.media.append(media)
+                else:
+                    existing.update(media)
             self.project.overlays = configured_overlays
             self.project.audio_tracks = [
                 {**track, "end_us": self.project.duration_us} for track in configured_audio
@@ -1460,27 +1678,39 @@ class ScreenStudioWindow(QMainWindow):
             ]
             self.project.clips = [Clip("screen-1", 0, self.project.duration_us, 0, self.project.duration_us)]
             self.project.cameras = suggest_zoom_regions(self.project.cursor, self.project.duration_us)
+            # Captures populate Project Files only. The editor never silently
+            # creates timeline elements; the user chooses placement or
+            # explicitly invokes Auto-sync.
             self.project.elements = [item for item in self.project.elements if item.get("kind") != "autozoom"]
-            self.project.elements.extend(
-                make_element(f"zoom-{index + 1}", "autozoom", region.start_us, region.end_us, label=f"Auto-zoom {index + 1}", region_index=index, scale=region.scale)
-                for index, region in enumerate(self.project.cameras)
-            )
+            capture_meta = {
+                "capture_id": self.capture_id,
+                "capture_index": self.capture_index,
+                "capture_label": f"Capture {self.capture_index}",
+            }
             streams = [
-                {"id": "screen-1", "kind": "screen", "path": str(request.output_file or request.output_dir / "screen.mp4"), "start_us": 0, "end_us": self.project.duration_us},
+                {"id": "screen-1", "kind": "screen", "path": str(request.output_file or request.output_dir / "screen.mp4"), "start_us": 0, "end_us": self.project.duration_us, **capture_meta},
             ]
             if request.system_audio:
-                streams.append({"id": "system-audio", "kind": "system", "path": str(request.output_dir / "system-audio.wav"), "start_us": 0, "end_us": self.project.duration_us, "requested": True})
+                streams.append({"id": "system-audio", "kind": "system", "path": str(request.output_dir / "system-audio.wav"), "start_us": 0, "end_us": self.project.duration_us, "requested": True, **capture_meta})
             if request.microphone:
-                streams.append({"id": "microphone", "kind": "microphone", "path": str(request.output_dir / "microphone.wav"), "start_us": 0, "end_us": self.project.duration_us, "requested": True})
+                streams.append({"id": "microphone", "kind": "microphone", "path": str(request.output_dir / "microphone.wav"), "start_us": 0, "end_us": self.project.duration_us, "requested": True, **capture_meta})
             if request.camera_id:
-                streams.append({"id": "camera-1", "kind": "camera", "path": str(request.output_dir / "camera.mp4"), "start_us": 0, "end_us": self.project.duration_us, "requested": True})
+                streams.append({"id": "camera-1", "kind": "camera", "path": str(request.output_dir / "camera.mp4"), "start_us": 0, "end_us": self.project.duration_us, "requested": True, **capture_meta})
             self.capture_manifest_path = write_capture_manifest(
                 request.output_dir / "capture.timeline.json",
                 project_id=self.project.project_id,
                 duration_us=self.project.duration_us,
                 streams=streams,
+                capture_id=self.capture_id,
+                capture_index=self.capture_index,
+                started_at_utc=self.capture_started_utc.isoformat() if self.capture_started_utc else None,
+                stopped_at_utc=datetime.now(timezone.utc).isoformat(),
             )
-            self.project.media.append({"id": "capture-manifest", "kind": "auto-sync", "path": str(self.capture_manifest_path)})
+            self.project.media.append({"id": f"capture-manifest-{self.capture_index}", "kind": "auto-sync", "path": str(self.capture_manifest_path), **capture_meta})
+            for media in self.project.media:
+                if str(media.get("capture_id")) == self.capture_id:
+                    media["end_us"] = self.project.duration_us
+                    media["start_us"] = 0
             for track in self.project.audio_tracks:
                 if not any(str(item.get("id")) == str(track.get("id")) for item in self.project.media):
                     self.project.media.append({"id": track.get("id"), "kind": track.get("kind", "audio"), "path": track.get("path", "")})
@@ -1499,11 +1729,21 @@ class ScreenStudioWindow(QMainWindow):
 
     def _auto_zoom(self) -> None:
         self.project.cameras = suggest_zoom_regions(self.project.cursor, self.project.duration_us)
+        # Auto-zoom is a render model. It is deliberately not a timeline item
+        # until the user adds an Auto-zoom asset explicitly.
         self.project.elements = [item for item in self.project.elements if item.get("kind") != "autozoom"]
-        self.project.elements.extend(
-            make_element(f"zoom-{index + 1}", "autozoom", region.start_us, region.end_us, label=f"Auto-zoom {index + 1}", region_index=index, scale=region.scale)
-            for index, region in enumerate(self.project.cameras)
-        )
+        for index, region in enumerate(self.project.cameras, 1):
+            self.project.media = [item for item in self.project.media if item.get("id") != f"zoom-{index}"]
+            self.project.media.append({
+                "id": f"zoom-{index}",
+                "kind": "autozoom",
+                "path": f"native://autozoom/{index}",
+                "capture_label": "Auto-zoom",
+                "start_us": region.start_us,
+                "end_us": region.end_us,
+                "region_index": index - 1,
+                "scale": region.scale,
+            })
         self._refresh_ui()
         self.statusBar().showMessage(f"Generated {len(self.project.cameras)} camera regions")
 
@@ -1579,7 +1819,10 @@ class ScreenStudioWindow(QMainWindow):
         try:
             result = export_project(self.project, filename)
             if result.backend in {"native-copy", "native-render"}:
-                self.statusBar().showMessage(f"Exported {result.output_path}")
+                message = f"Exported {result.output_path}"
+                if result.warnings:
+                    message += " | " + " ; ".join(result.warnings)
+                self.statusBar().showMessage(message)
             else:
                 self.statusBar().showMessage(f"No playable source; wrote {result.render_plan_path}")
         except Exception as exc:  # noqa: BLE001 - surface export errors in UI

@@ -23,6 +23,7 @@ class ExportResult:
     render_plan_path: Path
     backend: str
     command: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
 def _screen_source(project: Project) -> Path | None:
@@ -40,7 +41,7 @@ def _canvas_size(project: Project) -> tuple[int, int]:
     return max(2, int(canvas.get("width", 1920))), max(2, int(canvas.get("height", 1080)))
 
 
-def _native_transform(project: Project, source: Path, output: Path) -> None:
+def _native_transform(project: Project, source: Path, output: Path) -> tuple[str, ...]:
     if not native_available():
         raise RuntimeError(
             "Native capture_engine.pyd is required for edited export. "
@@ -74,13 +75,15 @@ def _native_transform(project: Project, source: Path, output: Path) -> None:
         }
         for item in project.zoom_keyframes
     ]
+    warnings: list[str] = []
     audio_tracks = []
     for item in project.audio_tracks:
         if not item.get("path"):
             continue
         audio_path = Path(str(item.get("path")))
         if not audio_path.is_file():
-            raise FileNotFoundError(f"The audio sidecar does not exist: {audio_path}")
+            warnings.append(f"Skipped missing audio sidecar: {audio_path}")
+            continue
         audio_tracks.append({"path": str(audio_path)})
     media_by_id = {str(item.get("id")): item for item in project.media}
     video_overlays = []
@@ -88,9 +91,13 @@ def _native_transform(project: Project, source: Path, output: Path) -> None:
         if str(overlay.get("kind", "")).casefold() != "webcam":
             continue
         media = media_by_id.get(str(overlay.get("asset_id", "camera-1")))
-        camera_path = Path(str(media.get("path", ""))) if media else Path()
+        camera_path = Path(str(media.get("path", ""))) if media and media.get("path") else Path()
         if not camera_path.is_file():
-            raise FileNotFoundError(f"The camera sidecar does not exist: {camera_path}")
+            warnings.append(
+                "Skipped webcam overlay because its camera sidecar is unavailable"
+                + (f": {camera_path}" if str(camera_path) else ".")
+            )
+            continue
         video_overlays.append({
             "path": str(camera_path),
             "x": float(overlay.get("x", 0.72)),
@@ -112,6 +119,7 @@ def _native_transform(project: Project, source: Path, output: Path) -> None:
         str(project.cursor_mode).casefold() in {"still", "follow", "cursor-follow"},
         prefer_hardware,
     )
+    return tuple(warnings)
 
 
 def export_project(project: Project, output_path: str | Path) -> ExportResult:
@@ -138,7 +146,7 @@ def export_project(project: Project, output_path: str | Path) -> ExportResult:
         shutil.copyfile(source, output)
         return ExportResult(output, plan_path, "native-copy", ())
 
-    _native_transform(project, source, output)
+    warnings = _native_transform(project, source, output)
     if not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError("Native Media Foundation renderer returned without creating a valid output file.")
-    return ExportResult(output, plan_path, "native-render", ())
+    return ExportResult(output, plan_path, "native-render", (), warnings)

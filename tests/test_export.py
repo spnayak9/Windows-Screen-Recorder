@@ -61,6 +61,29 @@ class ExportTests(unittest.TestCase):
             self.assertTrue(output.exists())
             self.assertEqual(calls[0][5][0]["start_us"], 1_000_000)
 
+    def test_missing_optional_camera_overlay_is_skipped_with_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "capture.mp4"
+            source.write_bytes(b"native-mp4-placeholder")
+            project = demo_project()
+            project.media = [{"id": "screen-1", "kind": "screen", "path": str(source)}]
+            project.overlays = [{"id": "webcam-1", "kind": "webcam", "asset_id": "camera-1"}]
+            project.cameras = [CameraRegion(0, 1_000_000)]
+            calls = []
+            fake_module = type("Native", (), {})()
+
+            def fake_export(*args):
+                calls.append(args)
+                Path(args[1]).write_bytes(b"native-rendered-mp4")
+
+            fake_module.export_video_with_zoom = fake_export
+            with patch("screen_studio.export.native_available", return_value=True), patch("screen_studio.export._module", return_value=fake_module):
+                result = export_project(project, root / "export.mp4")
+            self.assertTrue(result.output_path.exists())
+            self.assertTrue(result.warnings)
+            self.assertEqual(calls[0][8], [])
+
 
 if __name__ == "__main__":
     unittest.main()

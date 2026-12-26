@@ -32,10 +32,12 @@
 - Native Media Foundation MP4 stream-copy export for an unchanged recording and
   native decoded/cropped/re-encoded export for edited recordings. No external
   media process is used by the application.
-- Unified JSON timeline elements now back the editor tracks. Project files can
-  be imported, placed, removed, edited, nudged, and reordered from a timeline
-  context menu; a capture-session manifest records QPC-relative stream timing
-  for auto-sync.
+- Unified JSON timeline elements now back the editor tracks. Project files are
+  grouped by media category and Capture N, and captured files remain untimed
+  until the user explicitly places them. Start/end plus UTC timestamps are
+  recorded per stream in the capture manifest. Files can be added at the
+  playhead, timeline start/end, or from each track's plus buttons; elements can
+  be dragged, removed, edited, nudged, and reordered from context menus.
 - The preview uses Qt's native media backend for real screen frames when a
   playable source exists and shows an explicit empty state otherwise. Still-
   cursor mode follows the smoothed source camera and centers the cursor.
@@ -50,9 +52,10 @@
 - Native camera capture writes `camera.mp4` using Media Foundation and native
   WASAPI loopback/microphone capture writes independent PCM WAV sidecars. The
   capture-session JSON records their synchronized QPC-relative timeline.
-- The editor's right pane is now dedicated to project files, including recorded
-  screen media, requested auxiliary streams, the capture sync manifest, import,
-  timeline placement, and Auto-sync. Capture/cursor/camera/audio/canvas/export
+- The editor's right pane is now dedicated to categorized project files,
+  including Capture 1/Capture 2 groups, recorded screen media, requested
+  auxiliary streams, auto-zoom assets, the capture sync manifest, imports,
+  explicit timeline placement, and Auto-sync. Capture/cursor/camera/audio/canvas/export
   configuration lives in a separate settings window reachable from File,
   Capture, Settings, and the editor navigation.
 - The recording HUD can be dragged by its title area while recording.

@@ -31,6 +31,8 @@ class PreviewWidget(QWidget):
         super().__init__(parent)
         self.project: Project | None = None
         self.time_us = 0
+        self._display_time_us = 0
+        self._requested_time_us = 0
         self._video_source = ""
         self._video_image = QImage()
         self._camera_source = ""
@@ -81,6 +83,13 @@ class PreviewWidget(QWidget):
 
     def set_time(self, time_us: int) -> None:
         self.time_us = max(0, int(time_us))
+        self._requested_time_us = self.time_us
+        # Keep the requested timeline position for empty/unloaded media. Once
+        # native Qt decoding supplies a frame, _on_video_frame replaces it
+        # with that frame's presentation timestamp so cursor and pixels use
+        # the same clock.
+        if self._video_image.isNull():
+            self._display_time_us = self.time_us
         if self._player is not None and self._video_source and not self._video_source.startswith("synthetic://"):
             self._player.setPosition(self.time_us // 1000)
         if self._camera_player is not None and self._camera_source and not self._camera_source.startswith(("synthetic://", "native://")):
@@ -94,6 +103,15 @@ class PreviewWidget(QWidget):
             return
         if not image.isNull():
             self._video_image = image
+            frame_time = -1
+            try:
+                frame_time = int(frame.startTime())
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                pass
+            if frame_time >= 0:
+                self._display_time_us = frame_time
+            elif self._player is not None:
+                self._display_time_us = max(0, int(self._player.position()) * 1000)
             self.update()
 
     def _on_camera_frame(self, frame) -> None:
@@ -129,10 +147,11 @@ class PreviewWidget(QWidget):
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Open or create a project")
             return
 
+        display_time_us = self._display_time_us if not self._video_image.isNull() else self.time_us
         focus_u, focus_v, scale = camera_state_for_cursor_mode(
             project.cameras,
             project.cursor,
-            self.time_us,
+            display_time_us,
             project.zoom_keyframes,
             project.cursor_mode,
         )
@@ -158,7 +177,7 @@ class PreviewWidget(QWidget):
             painter.drawText(content, Qt.AlignmentFlag.AlignCenter, label)
         painter.restore()
 
-        cursor = interpolate_cursor(smooth_cursor(project.cursor), self.time_us)
+        cursor = interpolate_cursor(smooth_cursor(project.cursor), display_time_us)
         if cursor:
             u, v = cursor
             if project.cursor_mode.casefold() in {"still", "follow", "cursor-follow"}:
@@ -181,12 +200,12 @@ class PreviewWidget(QWidget):
                 (
                     sample
                     for sample in reversed(project.cursor)
-                    if sample.time_us <= self.time_us and sample.event in {"click", "double-click", "right-click", "middle-click"}
+                    if sample.time_us <= display_time_us and sample.event in {"click", "double-click", "right-click", "middle-click"}
                 ),
                 None,
             )
-            if click and self.time_us - click.time_us < 280_000:
-                radius = 16 + 28 * (1.0 - (self.time_us - click.time_us) / 280_000)
+            if click and display_time_us - click.time_us < 280_000:
+                radius = 16 + 28 * (1.0 - (display_time_us - click.time_us) / 280_000)
                 painter.setPen(QPen(QColor(47, 128, 237, 180), 3))
                 painter.drawEllipse(QPointF(x, y), radius, radius)
 
@@ -197,7 +216,7 @@ class PreviewWidget(QWidget):
         if webcam:
             start = int(webcam.get("start_us", 0))
             end = int(webcam.get("end_us", project.duration_us))
-            if start <= self.time_us <= end and bool(webcam.get("visible", True)):
+            if start <= display_time_us <= end and bool(webcam.get("visible", True)):
                 left = rect.left() + float(webcam.get("x", 0.72)) * rect.width()
                 top = rect.top() + float(webcam.get("y", 0.66)) * rect.height()
                 width = max(48.0, float(webcam.get("width", 0.22)) * rect.width())
@@ -220,7 +239,7 @@ class PreviewWidget(QWidget):
 
         painter.setPen(QColor("#aeb8c4"))
         painter.setFont(QFont("Segoe UI", 9))
-        painter.drawText(self.rect().adjusted(12, 0, -12, -8), Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight, f"{self.time_us / 1_000_000:.2f}s")
+        painter.drawText(self.rect().adjusted(12, 0, -12, -8), Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight, f"{display_time_us / 1_000_000:.2f}s")
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API name
         if event.button() == Qt.MouseButton.LeftButton:

@@ -38,6 +38,30 @@ class LayersAndSyncTests(unittest.TestCase):
             self.assertEqual(project.elements[0]["start_us"], 0)
             self.assertEqual(project.elements[0]["end_us"], 2_000_000)
 
+    def test_auto_sync_records_capture_metadata_without_duplicating_media(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            screen = root / "screen.mp4"
+            screen.write_bytes(b"screen")
+            project = Project(
+                duration_us=2_000_000,
+                media=[{"id": "screen-1", "kind": "screen", "path": "requested://screen"}],
+            )
+            manifest = write_capture_manifest(
+                root / "capture.timeline.json",
+                project_id=project.project_id,
+                duration_us=2_000_000,
+                capture_id="capture-1",
+                capture_index=1,
+                started_at_utc="2026-12-26T00:00:00+00:00",
+                stopped_at_utc="2026-12-26T00:00:02+00:00",
+                streams=[{"id": "screen-1", "kind": "screen", "path": str(screen), "start_us": 0, "end_us": 2_000_000}],
+            )
+            self.assertEqual(auto_sync_project(project, manifest), 1)
+            self.assertEqual(len([item for item in project.media if item["id"] == "screen-1"]), 1)
+            self.assertEqual(project.media[0]["capture_label"], "Capture 1")
+            self.assertEqual(project.elements[0]["asset_id"], "screen-1")
+
     def test_still_cursor_camera_follows_smoothed_cursor(self):
         state = camera_state_for_cursor_mode([], [CursorSample(0, 0.8, 0.2)], 0, mode="still")
         self.assertGreater(state[0], 0.5)
