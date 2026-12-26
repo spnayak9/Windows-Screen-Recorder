@@ -91,11 +91,12 @@ def _native_transform(project: Project, source: Path, output: Path) -> tuple[str
         if str(overlay.get("kind", "")).casefold() != "webcam":
             continue
         media = media_by_id.get(str(overlay.get("asset_id", "camera-1")))
-        camera_path = Path(str(media.get("path", ""))) if media and media.get("path") else Path()
-        if not camera_path.is_file():
+        camera_raw = str(media.get("path", "")) if media and media.get("path") else ""
+        camera_path = Path(camera_raw) if camera_raw else None
+        if camera_path is None or not camera_path.is_file():
             warnings.append(
                 "Skipped webcam overlay because its camera sidecar is unavailable"
-                + (f": {camera_path}" if str(camera_path) else ".")
+                + (f": {camera_raw}" if camera_raw else ".")
             )
             continue
         video_overlays.append({

@@ -57,6 +57,11 @@ be dragged and edited from their context menu. If a requested camera sidecar
 was not produced, export skips that optional overlay and reports a warning
 instead of failing the whole screen export.
 
+Each new capture is stored as `captures\Capture N\` with `screen record`,
+`audio`, `camera`, `cursor movement`, and `auto-sync` subfolders. Single-click
+an asset to open its native preview window; double-click it to add it at the
+current playhead (or synchronize all available streams for an Auto-sync file).
+
 ## Headless commands
 
 Create a project and render plan without opening a window:

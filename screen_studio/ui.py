@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+import json
+import shutil
 import time
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, QPoint, QRectF, QThread, QTimer, Qt, Signal, Slot
-from PySide6.QtGui import QAction, QCursor, QFont
+from PySide6.QtCore import QObject, QPoint, QRectF, QThread, QTimer, Qt, Signal, Slot, QUrl
+from PySide6.QtGui import QAction, QCursor, QFont, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -26,6 +28,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QTextEdit,
     QSizePolicy,
     QStackedWidget,
     QSpinBox,
@@ -41,6 +44,12 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+try:
+    from PySide6.QtMultimedia import QMediaPlayer, QVideoSink
+except ImportError:  # pragma: no cover - optional in headless environments
+    QMediaPlayer = None
+    QVideoSink = None
 
 from .auto_zoom import suggest_zoom_regions
 from .capture import CaptureRequest, create_engine
@@ -368,6 +377,115 @@ class ProjectBrowserWidget(QWidget):
             self.open_project_requested.emit(filename)
 
 
+class AssetPreviewWindow(QDialog):
+    """Open a project asset in its own native Qt preview window."""
+
+    VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+    AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg"}
+
+    def __init__(self, path: Path, *, text: str | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.path = path
+        self.player = None
+        self.sink = None
+        self.video_label = None
+        self.play_button = None
+        self.position_slider = None
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setWindowTitle(f"Asset preview — {path.name}")
+        self.resize(760, 480)
+        layout = QVBoxLayout(self)
+        header = QLabel(str(path))
+        header.setWordWrap(True)
+        layout.addWidget(header)
+
+        suffix = path.suffix.casefold()
+        if text is not None or suffix in {".json", ".txt", ".log", ".csv", ".bin"}:
+            editor = QTextEdit()
+            editor.setReadOnly(True)
+            if text is None:
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    text = path.read_bytes().hex(" ") if path.is_file() else f"File is unavailable:\n{path}"
+            editor.setPlainText(text)
+            layout.addWidget(editor, 1)
+            return
+
+        if suffix in self.VIDEO_SUFFIXES and QMediaPlayer is not None and QVideoSink is not None:
+            self.video_label = QLabel("Loading video…")
+            self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.video_label.setMinimumSize(480, 270)
+            self.video_label.setStyleSheet("background:#11151b; color:#c7d0db;")
+            layout.addWidget(self.video_label, 1)
+            controls = QHBoxLayout()
+            self.play_button = QPushButton("Play")
+            self.play_button.clicked.connect(self._toggle_play)
+            self.position_slider = QSlider(Qt.Orientation.Horizontal)
+            self.position_slider.setRange(0, 0)
+            self.position_slider.sliderMoved.connect(lambda value: self.player.setPosition(value) if self.player else None)
+            controls.addWidget(self.play_button)
+            controls.addWidget(self.position_slider, 1)
+            layout.addLayout(controls)
+            self.player = QMediaPlayer(self)
+            self.sink = QVideoSink(self)
+            self.player.setVideoSink(self.sink)
+            self.sink.videoFrameChanged.connect(self._frame_changed)
+            self.player.positionChanged.connect(self.position_slider.setValue)
+            self.player.durationChanged.connect(lambda value: self.position_slider.setRange(0, value))
+            self.player.errorOccurred.connect(lambda _error: self.video_label.setText(self.player.errorString() or "Video decoder error"))
+            self.player.setSource(QUrl.fromLocalFile(str(path)))
+            QTimer.singleShot(0, self._start_playback)
+            return
+
+        if suffix in self.AUDIO_SUFFIXES and QMediaPlayer is not None:
+            self.player = QMediaPlayer(self)
+            self.player.setSource(QUrl.fromLocalFile(str(path)))
+            label = QLabel("Audio ready — press Play")
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(label, 1)
+            controls = QHBoxLayout()
+            self.play_button = QPushButton("Play")
+            self.play_button.clicked.connect(self._toggle_play)
+            self.position_slider = QSlider(Qt.Orientation.Horizontal)
+            self.position_slider.setRange(0, 0)
+            self.position_slider.sliderMoved.connect(self.player.setPosition)
+            self.player.positionChanged.connect(self.position_slider.setValue)
+            self.player.durationChanged.connect(lambda value: self.position_slider.setRange(0, value))
+            controls.addWidget(self.play_button)
+            controls.addWidget(self.position_slider, 1)
+            layout.addLayout(controls)
+            QTimer.singleShot(0, self._start_playback)
+            return
+
+        layout.addWidget(QLabel(f"Cannot preview this asset type in the native viewer:\n{path}"), 1)
+
+    def _frame_changed(self, frame) -> None:
+        if self.video_label is None:
+            return
+        image = frame.toImage()
+        if image.isNull():
+            return
+        pixmap = QPixmap.fromImage(image)
+        self.video_label.setPixmap(pixmap.scaled(self.video_label.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+    def _toggle_play(self) -> None:
+        if self.player is None or self.play_button is None:
+            return
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+            self.play_button.setText("Play")
+        else:
+            self.player.play()
+            self.play_button.setText("Pause")
+
+    def _start_playback(self) -> None:
+        if self.player is not None:
+            self.player.play()
+            if self.play_button is not None:
+                self.play_button.setText("Pause")
+
+
 class RecordingSettingsDialog(QDialog):
     """Capture/export settings kept out of the editing inspector."""
 
@@ -556,6 +674,7 @@ class ScreenStudioWindow(QMainWindow):
         self._discovery_thread: QThread | None = None
         self._discovery_worker: DeviceDiscoveryWorker | None = None
         self._discovered_sources: dict[str, list[dict]] = {}
+        self._asset_windows: list[AssetPreviewWindow] = []
         self._build_ui()
         self.hud = RecordingHud(self)
         self.hud.pauseRequested.connect(self._toggle_capture_pause)
@@ -824,6 +943,7 @@ class ScreenStudioWindow(QMainWindow):
         self.project_files.setHeaderHidden(True)
         self.project_files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.project_files.customContextMenuRequested.connect(self._project_files_context_menu)
+        self.project_files.itemClicked.connect(self._project_file_clicked)
         self.project_files.itemDoubleClicked.connect(lambda item, _column: self._place_project_file(item, self.time_slider.value()))
         right_layout.addWidget(self.project_files, 1)
         add_file_button = QPushButton("＋ Add external file")
@@ -1133,6 +1253,8 @@ class ScreenStudioWindow(QMainWindow):
         kind = str(media.get("kind", "media")).casefold()
         if kind == "auto-sync":
             return "Auto-sync"
+        if kind in {"cursor", "cursor-events", "telemetry"}:
+            return "Cursor movement"
         if kind in {"autozoom", "zoom"}:
             return "Auto-zoom"
         if kind in {"camera", "webcam"}:
@@ -1140,7 +1262,7 @@ class ScreenStudioWindow(QMainWindow):
         if kind in {"audio", "system", "microphone"}:
             return "Audio"
         if kind in {"screen", "video"}:
-            return "Screen"
+            return "Screen record"
         return "Imported files"
 
     @staticmethod
@@ -1152,24 +1274,25 @@ class ScreenStudioWindow(QMainWindow):
         return f"Capture {index}" if index is not None else "Imported files"
 
     def _populate_project_files(self) -> None:
-        categories: dict[str, QTreeWidgetItem] = {}
-        groups: dict[tuple[str, str], QTreeWidgetItem] = {}
+        capture_groups: dict[str, QTreeWidgetItem] = {}
+        categories: dict[tuple[str, str], QTreeWidgetItem] = {}
         for media in self.project.media:
-            category_name = self._media_category(media)
-            category = categories.get(category_name)
-            if category is None:
-                category = QTreeWidgetItem([category_name])
-                category.setData(0, Qt.ItemDataRole.UserRole, None)
-                self.project_files.addTopLevelItem(category)
-                categories[category_name] = category
             group_name = self._media_capture_label(media)
-            group_key = (category_name, group_name)
-            group = groups.get(group_key)
+            group = capture_groups.get(group_name)
             if group is None:
                 group = QTreeWidgetItem([group_name])
                 group.setData(0, Qt.ItemDataRole.UserRole, None)
-                category.addChild(group)
-                groups[group_key] = group
+                group.setFont(0, QFont("Segoe UI", 10, QFont.Weight.DemiBold))
+                self.project_files.addTopLevelItem(group)
+                capture_groups[group_name] = group
+            category_name = self._media_category(media)
+            category_key = (group_name, category_name)
+            category = categories.get(category_key)
+            if category is None:
+                category = QTreeWidgetItem([category_name])
+                category.setData(0, Qt.ItemDataRole.UserRole, None)
+                group.addChild(category)
+                categories[category_key] = category
             media_path = str(media.get("path", ""))
             available = media_path.startswith(("native://", "synthetic://")) or Path(media_path).is_file()
             state = "✓" if available else "requested / missing"
@@ -1177,8 +1300,25 @@ class ScreenStudioWindow(QMainWindow):
             item = QTreeWidgetItem([f"{name}  [{state}]"])
             item.setData(0, Qt.ItemDataRole.UserRole, media.get("id"))
             item.setToolTip(0, media_path)
-            group.addChild(item)
+            category.addChild(item)
         self.project_files.expandAll()
+
+    def _project_file_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
+        media = self._media_from_tree_item(item)
+        if media is not None:
+            self._open_asset_preview(media)
+
+    def _open_asset_preview(self, media: dict) -> None:
+        raw_path = str(media.get("path", ""))
+        path = Path(raw_path)
+        if raw_path.startswith(("native://", "synthetic://")):
+            text = json.dumps(media, indent=2, sort_keys=True)
+            window = AssetPreviewWindow(path, text=text, parent=self)
+        else:
+            window = AssetPreviewWindow(path, parent=self)
+        self._asset_windows.append(window)
+        window.destroyed.connect(lambda _object=None, value=window: self._asset_windows.remove(value) if value in self._asset_windows else None)
+        window.show()
 
     def _media_from_tree_item(self, item: QTreeWidgetItem | None) -> dict | None:
         if item is None:
@@ -1579,12 +1719,22 @@ class ScreenStudioWindow(QMainWindow):
 
     def _start_capture(self) -> None:
         base_dir = self.project_path.parent if self.project_path is not None else Path.cwd() / "build" / "projects"
-        capture_dir = base_dir / "captures" / datetime.now().strftime("session-%Y%m%d-%H%M%S")
+        next_capture_index = 1 + max(
+            [int(item.get("capture_index", 0) or 0) for item in self.project.media if item.get("capture_index") is not None] or [0]
+        )
+        capture_dir = base_dir / "captures" / f"Capture {next_capture_index}"
+        screen_dir = capture_dir / "screen record"
+        audio_dir = capture_dir / "audio"
+        camera_dir = capture_dir / "camera"
+        cursor_dir = capture_dir / "cursor movement"
+        sync_dir = capture_dir / "auto-sync"
+        for folder in (screen_dir, audio_dir, camera_dir, cursor_dir, sync_dir):
+            folder.mkdir(parents=True, exist_ok=True)
         source_kind = str(self.source_combo.currentData() or "monitor")
         target = self.capture_target.currentData()
         monitor_index = int(target) if source_kind == "monitor" and target is not None else -1
         window_title = str(target or "") if source_kind == "window" else ""
-        output_file = capture_dir / "screen.mp4"
+        output_file = screen_dir / "screen.mp4"
         width = int(self.capture_settings.get("width", 1920))
         height = int(self.capture_settings.get("height", 1080))
         fps = int(self.capture_settings.get("fps", 60))
@@ -1620,9 +1770,7 @@ class ScreenStudioWindow(QMainWindow):
         self.capture_started_ns = time.perf_counter_ns()
         self.capture_started_utc = datetime.now(timezone.utc)
         self.capture_id = str(uuid4())
-        self.capture_index = 1 + max(
-            [int(item.get("capture_index", 0) or 0) for item in self.project.media if item.get("capture_index") is not None] or [0]
-        )
+        self.capture_index = next_capture_index
         self._capture_paused = False
         capture_meta = {
             "capture_id": self.capture_id,
@@ -1633,12 +1781,12 @@ class ScreenStudioWindow(QMainWindow):
         }
         media = [{"id": "screen-1", "kind": "screen", "path": str(output_file), **capture_meta}]
         if self.webcam_enabled.isChecked() and isinstance(camera, dict):
-            media.append({"id": "camera-1", "kind": "camera", "path": str(capture_dir / "camera.mp4"), "device_id": camera.get("device_id", ""), "requested": True, **capture_meta})
+            media.append({"id": "camera-1", "kind": "camera", "path": str(camera_dir / "camera.mp4"), "device_id": camera.get("device_id", ""), "requested": True, **capture_meta})
         audio_tracks = []
         if self.system_audio_checkbox.isChecked():
-            audio_tracks.append({"id": "system-audio", "kind": "system", "path": str(capture_dir / "system-audio.wav"), **capture_meta})
+            audio_tracks.append({"id": "system-audio", "kind": "system", "path": str(audio_dir / "system-audio.wav"), **capture_meta})
         if self.microphone_checkbox.isChecked():
-            audio_tracks.append({"id": "microphone", "kind": "microphone", "path": str(capture_dir / "microphone.wav"), "device_id": self.microphone_combo.currentData() or "", **capture_meta})
+            audio_tracks.append({"id": "microphone", "kind": "microphone", "path": str(audio_dir / "microphone.wav"), "device_id": self.microphone_combo.currentData() or "", **capture_meta})
         overlays = []
         if self.webcam_enabled.isChecked():
             overlays.append({"id": "webcam-1", "kind": "webcam", "asset_id": "camera-1", "x": 0.72, "y": 0.66, "width": float(self.webcam_scale.value()), "height": float(self.webcam_scale.value()) * 0.75, "start_us": 0, "end_us": 1, "visible": True})
@@ -1649,6 +1797,26 @@ class ScreenStudioWindow(QMainWindow):
         self.hud.move(self.geometry().center().x() - self.hud.width() // 2, max(20, self.geometry().top() + 42))
         self._refresh_ui()
         self.statusBar().showMessage(f"Recording with {metadata['backend']} into {capture_dir}")
+
+    @staticmethod
+    def _organize_capture_files(capture_dir: Path) -> None:
+        """Move native sidecars into the stable Capture N folder layout."""
+        destinations = {
+            "camera.mp4": capture_dir / "camera" / "camera.mp4",
+            "system-audio.wav": capture_dir / "audio" / "system-audio.wav",
+            "microphone.wav": capture_dir / "audio" / "microphone.wav",
+            "cursor.telemetry.json": capture_dir / "cursor movement" / "cursor.telemetry.json",
+            "cursor_events.bin": capture_dir / "cursor movement" / "cursor_events.bin",
+            "capture.manifest.json": capture_dir / "cursor movement" / "capture.manifest.json",
+        }
+        for filename, destination in destinations.items():
+            source = capture_dir / filename
+            if not source.is_file() or source == destination:
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists():
+                destination.unlink()
+            shutil.move(str(source), str(destination))
 
     def _stop_capture(self) -> None:
         if self.capture_engine is None or self.capture_request is None:
@@ -1662,6 +1830,7 @@ class ScreenStudioWindow(QMainWindow):
         request = self.capture_request
         try:
             self.project = self.capture_engine.stop(self.capture_request, duration_us)
+            self._organize_capture_files(request.output_dir)
             self.project.name = project_name
             for media in configured_media:
                 existing = next((item for item in self.project.media if str(item.get("id")) == str(media.get("id"))), None)
@@ -1682,6 +1851,10 @@ class ScreenStudioWindow(QMainWindow):
             # creates timeline elements; the user chooses placement or
             # explicitly invokes Auto-sync.
             self.project.elements = [item for item in self.project.elements if item.get("kind") != "autozoom"]
+            audio_dir = request.output_dir / "audio"
+            camera_dir = request.output_dir / "camera"
+            cursor_dir = request.output_dir / "cursor movement"
+            sync_dir = request.output_dir / "auto-sync"
             capture_meta = {
                 "capture_id": self.capture_id,
                 "capture_index": self.capture_index,
@@ -1691,13 +1864,13 @@ class ScreenStudioWindow(QMainWindow):
                 {"id": "screen-1", "kind": "screen", "path": str(request.output_file or request.output_dir / "screen.mp4"), "start_us": 0, "end_us": self.project.duration_us, **capture_meta},
             ]
             if request.system_audio:
-                streams.append({"id": "system-audio", "kind": "system", "path": str(request.output_dir / "system-audio.wav"), "start_us": 0, "end_us": self.project.duration_us, "requested": True, **capture_meta})
+                streams.append({"id": "system-audio", "kind": "system", "path": str(audio_dir / "system-audio.wav"), "start_us": 0, "end_us": self.project.duration_us, "requested": True, **capture_meta})
             if request.microphone:
-                streams.append({"id": "microphone", "kind": "microphone", "path": str(request.output_dir / "microphone.wav"), "start_us": 0, "end_us": self.project.duration_us, "requested": True, **capture_meta})
+                streams.append({"id": "microphone", "kind": "microphone", "path": str(audio_dir / "microphone.wav"), "start_us": 0, "end_us": self.project.duration_us, "requested": True, **capture_meta})
             if request.camera_id:
-                streams.append({"id": "camera-1", "kind": "camera", "path": str(request.output_dir / "camera.mp4"), "start_us": 0, "end_us": self.project.duration_us, "requested": True, **capture_meta})
+                streams.append({"id": "camera-1", "kind": "camera", "path": str(camera_dir / "camera.mp4"), "start_us": 0, "end_us": self.project.duration_us, "requested": True, **capture_meta})
             self.capture_manifest_path = write_capture_manifest(
-                request.output_dir / "capture.timeline.json",
+                sync_dir / "capture.timeline.json",
                 project_id=self.project.project_id,
                 duration_us=self.project.duration_us,
                 streams=streams,
@@ -1707,6 +1880,13 @@ class ScreenStudioWindow(QMainWindow):
                 stopped_at_utc=datetime.now(timezone.utc).isoformat(),
             )
             self.project.media.append({"id": f"capture-manifest-{self.capture_index}", "kind": "auto-sync", "path": str(self.capture_manifest_path), **capture_meta})
+            for media_id, media_kind, media_path in (
+                (f"cursor-telemetry-{self.capture_index}", "cursor", cursor_dir / "cursor.telemetry.json"),
+                (f"cursor-events-{self.capture_index}", "cursor", cursor_dir / "cursor_events.bin"),
+                (f"native-capture-manifest-{self.capture_index}", "cursor", cursor_dir / "capture.manifest.json"),
+            ):
+                if media_path.is_file():
+                    self.project.media.append({"id": media_id, "kind": media_kind, "path": str(media_path), **capture_meta})
             for media in self.project.media:
                 if str(media.get("capture_id")) == self.capture_id:
                     media["end_us"] = self.project.duration_us

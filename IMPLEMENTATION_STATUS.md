@@ -58,6 +58,10 @@
   explicit timeline placement, and Auto-sync. Capture/cursor/camera/audio/canvas/export
   configuration lives in a separate settings window reachable from File,
   Capture, Settings, and the editor navigation.
+- New sessions are physically organized as `captures\Capture N\screen record`,
+  `audio`, `camera`, `cursor movement`, and `auto-sync` folders. Single-click
+  opens a native Qt video/audio/text preview; double-click places the asset at
+  the playhead or invokes explicit Auto-sync.
 - The recording HUD can be dragged by its title area while recording.
 
 ## Remaining native media work

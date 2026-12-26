@@ -37,6 +37,9 @@ class PreviewWidget(QWidget):
         self._video_image = QImage()
         self._camera_source = ""
         self._camera_image = QImage()
+        self._pause_video_after_frame = False
+        self._pause_camera_after_frame = False
+        self._video_error = ""
         self._player = QMediaPlayer(self) if QMediaPlayer is not None else None
         self._sink = QVideoSink(self) if QVideoSink is not None else None
         self._camera_player = QMediaPlayer(self) if QMediaPlayer is not None else None
@@ -44,6 +47,7 @@ class PreviewWidget(QWidget):
         if self._player is not None and self._sink is not None:
             self._player.setVideoSink(self._sink)
             self._sink.videoFrameChanged.connect(self._on_video_frame)
+            self._player.errorOccurred.connect(self._on_video_error)
             self._player.pause()
         if self._camera_player is not None and self._camera_sink is not None:
             self._camera_player.setVideoSink(self._camera_sink)
@@ -64,21 +68,26 @@ class PreviewWidget(QWidget):
         if source != self._video_source:
             self._video_source = source
             self._video_image = QImage()
+            self._video_error = ""
             if self._player is not None:
                 if source and not source.startswith("synthetic://"):
                     self._player.setSource(QUrl.fromLocalFile(source))
+                    self._pause_video_after_frame = True
+                    self._player.play()
                 else:
                     self._player.setSource(QUrl())
-                self._player.pause()
+                    self._player.pause()
         if camera_source != self._camera_source:
             self._camera_source = camera_source
             self._camera_image = QImage()
             if self._camera_player is not None:
                 if camera_source and not camera_source.startswith(("synthetic://", "native://")):
                     self._camera_player.setSource(QUrl.fromLocalFile(camera_source))
+                    self._pause_camera_after_frame = True
+                    self._camera_player.play()
                 else:
                     self._camera_player.setSource(QUrl())
-                self._camera_player.pause()
+                    self._camera_player.pause()
         self.update()
 
     def set_time(self, time_us: int) -> None:
@@ -91,9 +100,13 @@ class PreviewWidget(QWidget):
         if self._video_image.isNull():
             self._display_time_us = self.time_us
         if self._player is not None and self._video_source and not self._video_source.startswith("synthetic://"):
+            self._pause_video_after_frame = True
             self._player.setPosition(self.time_us // 1000)
+            self._player.play()
         if self._camera_player is not None and self._camera_source and not self._camera_source.startswith(("synthetic://", "native://")):
+            self._pause_camera_after_frame = True
             self._camera_player.setPosition(self.time_us // 1000)
+            self._camera_player.play()
         self.update()
 
     def _on_video_frame(self, frame) -> None:
@@ -112,6 +125,14 @@ class PreviewWidget(QWidget):
                 self._display_time_us = frame_time
             elif self._player is not None:
                 self._display_time_us = max(0, int(self._player.position()) * 1000)
+            if self._pause_video_after_frame and self._player is not None:
+                self._player.pause()
+                self._pause_video_after_frame = False
+            self.update()
+
+    def _on_video_error(self, error) -> None:
+        if self._player is not None:
+            self._video_error = self._player.errorString() or str(error)
             self.update()
 
     def _on_camera_frame(self, frame) -> None:
@@ -121,6 +142,9 @@ class PreviewWidget(QWidget):
             return
         if not image.isNull():
             self._camera_image = image
+            if self._pause_camera_after_frame and self._camera_player is not None:
+                self._camera_player.pause()
+                self._pause_camera_after_frame = False
             self.update()
 
     def _content_rect(self) -> QRectF:
@@ -174,6 +198,8 @@ class PreviewWidget(QWidget):
             label = "Waiting for the recorded screen frame"
             if not self._video_source or self._video_source.startswith("synthetic://"):
                 label = "Add or record a screen video to preview it"
+            elif self._video_error:
+                label = f"Preview decoder error: {self._video_error}"
             painter.drawText(content, Qt.AlignmentFlag.AlignCenter, label)
         painter.restore()
 
