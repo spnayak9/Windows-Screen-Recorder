@@ -5,14 +5,19 @@
 - Python project model with versioned JSON persistence and atomic replacement.
 - Cursor telemetry normalization and an analytic damped-spring smoothing model
   with bounded time steps.
-- Explicit-click auto-zoom grouping with Recordly-derived lead-in, delay,
-  click-cluster, strongest-focus, and exit timing behavior.
+- Auto-zoom grouping with click clustering, dwell candidates, strongest-focus,
+  lead-in/delay/exit timing, animated camera entry/hold/exit, and manual zoom
+  keyframe interpolation.
 - Primary clip timeline with source-time mapping, split, trim, undo, and redo.
 - Shared JSON render-plan generation for preview/export orchestration.
 - Synthetic capture fallback that writes a session manifest and cursor telemetry.
-- PySide6 editor UI with preview, project open/save, capture controls, timeline split/trim, auto-zoom, and export-plan actions, plus a Tkinter development fallback.
+- PySide6 project browser and dark editor shell with recent-project search,
+  capture/source inspector tabs, camera/cursor/audio/caption/canvas/export
+  controls, webcam overlay geometry, multi-track timeline, split/trim,
+  auto-zoom, manual keyframes, and export-plan actions, plus a Tkinter
+  development fallback.
 - Headless `--demo` and `--export-plan` CLI commands.
-- 26 Python unit tests and a PowerShell check script.
+- 32 Python unit tests and a PowerShell check script.
 - C++20 native session/telemetry core with standalone CTest target.
 - Visual Studio x64 Debug and Release builds verified; `screen_studio\capture_engine.cp313-win_amd64.pyd` loads through `NativeCaptureAdapter`.
 - Native adapter round-trip and offscreen UI capture-cycle tests pass.

@@ -7,7 +7,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 from .models import Project
-from .motion import camera_transform, interpolate_cursor
+from .motion import camera_state_at_time, interpolate_cursor, smooth_cursor
 
 
 class PreviewWidget(QWidget):
@@ -59,11 +59,7 @@ class PreviewWidget(QWidget):
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Open or create a project")
             return
 
-        camera = next((c.normalized() for c in project.cameras if c.start_us <= self.time_us <= c.end_us), None)
-        scale = camera.scale if camera else 1.0
-        focus_u = camera.u if camera else 0.5
-        focus_v = camera.v if camera else 0.5
-        focus_u, focus_v, scale = camera_transform(focus_u, focus_v, scale)
+        focus_u, focus_v, scale = camera_state_at_time(project.cameras, self.time_us, project.zoom_keyframes)
 
         # Synthetic desktop preview. The geometry is stable and makes camera
         # motion visible without requiring a media decoder in the UI process.
@@ -100,7 +96,7 @@ class PreviewWidget(QWidget):
         painter.drawText(QRectF(content.left() + 48, content.top() + 110, content.width() * 0.18, 24), "Preview canvas")
         painter.restore()
 
-        cursor = interpolate_cursor(project.cursor, self.time_us)
+        cursor = interpolate_cursor(smooth_cursor(project.cursor), self.time_us)
         if cursor:
             u, v = cursor
             x = rect.left() + u * rect.width()
@@ -114,6 +110,44 @@ class PreviewWidget(QWidget):
             painter.setPen(QPen(QColor("#2f80ed"), 2))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QPointF(x, y), 15, 15)
+
+            click = next(
+                (
+                    sample
+                    for sample in reversed(project.cursor)
+                    if sample.time_us <= self.time_us and sample.event in {"click", "double-click", "right-click", "middle-click"}
+                ),
+                None,
+            )
+            if click and self.time_us - click.time_us < 280_000:
+                radius = 16 + 28 * (1.0 - (self.time_us - click.time_us) / 280_000)
+                painter.setPen(QPen(QColor(47, 128, 237, 180), 3))
+                painter.drawEllipse(QPointF(x, y), radius, radius)
+
+        # Webcam is an editor overlay, independent of the source crop. The
+        # synthetic surface is intentional until the native camera stream is
+        # attached to the render graph; its geometry and styling are already
+        # persisted in the project and used by the export plan.
+        webcam = next((item for item in project.overlays if item.get("kind") == "webcam"), None)
+        if webcam:
+            start = int(webcam.get("start_us", 0))
+            end = int(webcam.get("end_us", project.duration_us))
+            if start <= self.time_us <= end and bool(webcam.get("visible", True)):
+                left = rect.left() + float(webcam.get("x", 0.72)) * rect.width()
+                top = rect.top() + float(webcam.get("y", 0.66)) * rect.height()
+                width = max(48.0, float(webcam.get("width", 0.22)) * rect.width())
+                height = max(36.0, float(webcam.get("height", 0.22)) * rect.height())
+                painter.setPen(QPen(QColor("#0f172a"), 3))
+                painter.setBrush(QColor("#26354a"))
+                painter.drawRoundedRect(QRectF(left, top, width, height), 12, 12)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#3d6d91"))
+                painter.drawEllipse(QPointF(left + width * 0.5, top + height * 0.39), width * 0.12, height * 0.17)
+                painter.setBrush(QColor("#5c9ac2"))
+                painter.drawEllipse(QRectF(left + width * 0.26, top + height * 0.48, width * 0.48, height * 0.4))
+                painter.setPen(QColor("#e6edf5"))
+                painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+                painter.drawText(QRectF(left + 8, top + 8, width - 16, 16), "WEBCAM")
 
         painter.setPen(QColor("#aeb8c4"))
         painter.setFont(QFont("Segoe UI", 9))

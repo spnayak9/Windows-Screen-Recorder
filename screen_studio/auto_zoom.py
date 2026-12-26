@@ -16,15 +16,42 @@ class ZoomPolicy:
     zoom_in_us: int = 285_714
     exit_us: int = 408_160
     scale: float = 1.8
+    dwell_us: int = 900_000
+    dwell_radius: float = 0.025
 
 
 def _clicks(samples: list[CursorSample]) -> list[CursorSample]:
     return [s.normalized() for s in sorted(samples, key=lambda x: x.time_us) if s.event in {"click", "double-click", "right-click", "middle-click"}]
 
 
+def _interaction_candidates(samples: list[CursorSample], policy: ZoomPolicy) -> list[CursorSample]:
+    ordered = [sample.normalized() for sample in sorted(samples, key=lambda item: item.time_us)]
+    explicit = _clicks(ordered)
+    candidates = list(explicit)
+    if len(ordered) < 2:
+        return candidates
+    anchor = ordered[0]
+    for sample in ordered[1:]:
+        near_anchor = math.hypot(sample.u - anchor.u, sample.v - anchor.v) <= policy.dwell_radius
+        if not near_anchor:
+            anchor = sample
+            continue
+        if sample.time_us - anchor.time_us < policy.dwell_us:
+            continue
+        blocked = any(
+            abs(click.time_us - sample.time_us) <= policy.merge_gap_us
+            and math.hypot(click.u - sample.u, click.v - sample.v) <= policy.spatial_radius
+            for click in explicit
+        )
+        if not blocked:
+            candidates.append(CursorSample(sample.time_us, anchor.u, anchor.v, "dwell"))
+        anchor = sample
+    return sorted(candidates, key=lambda item: item.time_us)
+
+
 def suggest_zoom_regions(samples: list[CursorSample], duration_us: int, policy: ZoomPolicy | None = None) -> list[CameraRegion]:
     policy = policy or ZoomPolicy()
-    clicks = _clicks(samples)
+    clicks = _interaction_candidates(samples, policy)
     if not clicks or duration_us <= 0:
         return []
     groups: list[list[CursorSample]] = [[clicks[0]]]
@@ -39,7 +66,7 @@ def suggest_zoom_regions(samples: list[CursorSample], duration_us: int, policy: 
         # Keep the most informative interaction as the camera focus. A
         # double-click is stronger than a regular click; the latest event wins
         # ties so repeated clicks feel responsive.
-        anchor = max(group, key=lambda item: (2 if item.event == "double-click" else 1, item.time_us))
+        anchor = max(group, key=lambda item: (2 if item.event == "double-click" else 1 if item.event != "dwell" else 0, item.time_us))
         u, v = anchor.u, anchor.v
         first_click = min(item.time_us for item in group)
         last_click = max(item.time_us for item in group)

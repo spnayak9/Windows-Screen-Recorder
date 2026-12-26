@@ -49,7 +49,7 @@ def launch() -> None:
         return
 
     app = QApplication([])
-    window = ScreenStudioWindow(demo_project())
+    window = ScreenStudioWindow()
     window.show()
     app.exec()
 

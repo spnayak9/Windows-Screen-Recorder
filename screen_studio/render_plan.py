@@ -19,7 +19,12 @@ def build_render_plan(project: Project) -> dict[str, Any]:
         "background": project.style.get("background", {"kind": "solid", "color": "#20242B"}),
         "clips": [asdict(c.normalized()) for c in project.clips],
         "camera_regions": [asdict(c.normalized()) for c in project.cameras],
+        "zoom_keyframes": list(project.zoom_keyframes),
         "cursor_samples": [asdict(c) for c in smoothed],
+        "overlays": list(project.overlays),
+        "audio_tracks": list(project.audio_tracks),
+        "captions": list(project.captions),
+        "annotations": list(project.annotations),
         "export": project.export,
     }
 

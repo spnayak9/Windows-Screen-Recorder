@@ -86,11 +86,17 @@ class Clip:
 class Project:
     project_id: str = field(default_factory=lambda: str(uuid4()))
     schema: int = 1
+    name: str = "Untitled recording"
     duration_us: int = 0
     media: list[dict[str, Any]] = field(default_factory=list)
     clips: list[Clip] = field(default_factory=list)
     cursor: list[CursorSample] = field(default_factory=list)
     cameras: list[CameraRegion] = field(default_factory=list)
+    overlays: list[dict[str, Any]] = field(default_factory=list)
+    audio_tracks: list[dict[str, Any]] = field(default_factory=list)
+    captions: list[dict[str, Any]] = field(default_factory=list)
+    annotations: list[dict[str, Any]] = field(default_factory=list)
+    zoom_keyframes: list[dict[str, Any]] = field(default_factory=list)
     style: dict[str, Any] = field(
         default_factory=lambda: {
             "canvas": {"width": 1920, "height": 1080},
@@ -114,11 +120,17 @@ class Project:
             "format": "screenstudio-project",
             "schema": self.schema,
             "project_id": self.project_id,
+            "name": self.name,
             "duration_us": self.duration_us,
             "media": self.media,
             "clips": [asdict(c.normalized()) for c in self.clips],
             "cursor": [asdict(c.normalized()) for c in self.cursor],
             "camera_regions": [asdict(c.normalized()) for c in self.cameras],
+            "overlays": self.overlays,
+            "audio_tracks": self.audio_tracks,
+            "captions": self.captions,
+            "annotations": self.annotations,
+            "zoom_keyframes": self.zoom_keyframes,
             "style": self.style,
             "export": self.export,
         }
@@ -135,11 +147,17 @@ class Project:
         return cls(
             project_id=str(raw.get("project_id") or uuid4()),
             schema=1,
+            name=str(raw.get("name") or "Untitled recording"),
             duration_us=max(0, int(raw.get("duration_us", 0))),
             media=list(raw.get("media", [])),
             clips=clips,
             cursor=sorted(cursor, key=lambda x: x.time_us),
             cameras=sorted(cameras, key=lambda x: x.start_us),
+            overlays=list(raw.get("overlays", [])),
+            audio_tracks=list(raw.get("audio_tracks", [])),
+            captions=list(raw.get("captions", [])),
+            annotations=list(raw.get("annotations", [])),
+            zoom_keyframes=list(raw.get("zoom_keyframes", [])),
             style=dict(raw.get("style", {})),
             export=dict(raw.get("export", {})),
         )

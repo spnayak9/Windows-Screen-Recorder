@@ -118,3 +118,83 @@ def camera_transform(u: float, v: float, scale: float) -> tuple[float, float, fl
     scale = max(1.0, float(scale))
     half = 1.0 / (2.0 * scale)
     return min(1.0 - half, max(half, u)), min(1.0 - half, max(half, v)), scale
+
+
+def _interpolate_camera(
+    left: tuple[float, float, float],
+    right: tuple[float, float, float],
+    amount: float,
+) -> tuple[float, float, float]:
+    t = smoothstep(amount)
+    return (
+        left[0] + (right[0] - left[0]) * t,
+        left[1] + (right[1] - left[1]) * t,
+        left[2] + (right[2] - left[2]) * t,
+    )
+
+
+def camera_state_at_time(
+    regions: list[object],
+    time_us: int,
+    keyframes: list[dict] | None = None,
+) -> tuple[float, float, float]:
+    """Resolve the animated camera state shared by preview and export.
+
+    Regions are readable zoom blocks. Each block eases from the neutral camera
+    into its focus and eases toward the next focus (or neutral) before leaving.
+    Optional keyframes take precedence and are interpolated monotonically.
+    """
+
+    if keyframes:
+        ordered = sorted(keyframes, key=lambda item: int(item.get("time_us", 0)))
+        points = [
+            (
+                int(item.get("time_us", 0)),
+                camera_transform(float(item.get("u", 0.5)), float(item.get("v", 0.5)), float(item.get("scale", 1.0))),
+            )
+            for item in ordered
+        ]
+        if points:
+            if time_us <= points[0][0]:
+                return points[0][1]
+            if time_us >= points[-1][0]:
+                return points[-1][1]
+            for (left_time, left), (right_time, right) in zip(points, points[1:]):
+                if left_time <= time_us <= right_time:
+                    span = max(1, right_time - left_time)
+                    return _interpolate_camera(left, right, (time_us - left_time) / span)
+
+    normalized = [region.normalized() for region in regions if hasattr(region, "normalized")]
+    normalized.sort(key=lambda item: item.start_us)
+    if not normalized:
+        return 0.5, 0.5, 1.0
+
+    neutral = (0.5, 0.5, 1.0)
+    for index, region in enumerate(normalized):
+        if time_us < region.start_us:
+            return neutral
+        if region.start_us <= time_us <= region.end_us:
+            target = camera_transform(region.u, region.v, region.scale)
+            duration = max(1, region.end_us - region.start_us)
+            entry = min(350_000, max(60_000, duration // 4))
+            exit_span = min(450_000, max(80_000, duration // 4))
+            next_target = neutral
+            if index + 1 < len(normalized):
+                next_region = normalized[index + 1]
+                if next_region.start_us - region.end_us <= 900_000:
+                    next_target = camera_transform(next_region.u, next_region.v, next_region.scale)
+            if time_us < region.start_us + entry:
+                return _interpolate_camera(neutral, target, (time_us - region.start_us) / entry)
+            if time_us > region.end_us - exit_span:
+                return _interpolate_camera(target, next_target, (time_us - (region.end_us - exit_span)) / exit_span)
+            return target
+    return neutral
+
+
+def camera_crop_rect(u: float, v: float, scale: float) -> tuple[float, float, float, float]:
+    """Return the normalized source crop rectangle for a camera state."""
+
+    u, v, scale = camera_transform(u, v, scale)
+    half_x = 0.5 / scale
+    half_y = 0.5 / scale
+    return u - half_x, v - half_y, u + half_x, v + half_y
