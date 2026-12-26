@@ -11,7 +11,7 @@ A clean-room, Windows-first screen recording/editor prototype. It contains:
 - Media Foundation H.264 output with automatic hardware-transform selection, software fallback, and high/maximum quality profiles;
 - native Media Foundation camera capability discovery and WASAPI endpoint discovery, including stable IDs and advertised formats;
 - QPC-based low-level mouse telemetry in `cursor_events.bin` plus normalized editor telemetry for auto-zoom;
-- FFmpeg-free native MP4 stream-copy export; the old FFmpeg exporter remains available only when explicitly requested by code;
+- native Media Foundation MP4 stream-copy for unchanged recordings and native decoded/cropped/re-encoded export for edited recordings;
 - a Tkinter fallback for development when PySide6 is unavailable;
 - standalone Python and C++ tests.
 
@@ -43,13 +43,9 @@ then use **Start capture** and **Stop**. The native recording is written as
 `screen.mp4` together with `cursor_events.bin`, `cursor.telemetry.json`, and a
 capture manifest.
 
-The normal capture/export path does not require FFmpeg. If you explicitly use
-the legacy FFmpeg exporter, set its path before launching:
-
-```powershell
-$env:FFMPEG_PATH = 'C:\path\to\ffmpeg.exe'
-& .\.venv\Scripts\python.exe -m screen_studio.main
-```
+The application does not invoke an external media process. Recording, camera
+capture, audio capture, decoding, zoom compositing, and MP4 encoding use native
+Windows APIs exposed by `capture_engine.pyd`.
 
 ## Headless commands
 
@@ -78,11 +74,10 @@ The C++20 target builds the session/telemetry core and emits
 are available. Debug and Release builds have been verified with Visual Studio
 Build Tools.
 The real capture path uses Windows Graphics Capture, D3D11 staging textures, and
-Media Foundation; FFmpeg `gdigrab` is retained only as a legacy test/helper path
-and is not selected by `create_engine` for display/window capture. Native camera
-and WASAPI discovery is wired into the UI. Native camera/audio multiplexing and
-frame-level cursor/zoom compositing are the next media milestones; until then,
-the render plan remains the truthful artifact for transformed exports.
+Media Foundation. Native camera capture writes a synchronized `camera.mp4`
+sidecar, and native WASAPI loopback/microphone capture writes `system-audio.wav`
+and `microphone.wav` sidecars. The native Media Foundation exporter applies
+camera-region and manual-keyframe transforms to the final MP4.
 
 The build script automatically locates the Visual Studio x64 developer command
 environment, so it does not require a manually opened Developer Command Prompt.

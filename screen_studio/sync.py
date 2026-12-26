@@ -37,6 +37,7 @@ def auto_sync_project(project: Any, manifest_path: str | Path) -> int:
     streams = list(raw.get("streams", []))
     elements = ensure_elements(project)
     existing_assets = {str(item.get("asset_id")) for item in elements}
+    media_by_id = {str(item.get("id")): item for item in project.media}
     added = 0
     origin = min((int(item.get("start_us", 0)) for item in streams), default=0)
     for stream in streams:
@@ -44,12 +45,21 @@ def auto_sync_project(project: Any, manifest_path: str | Path) -> int:
         if not path.is_file():
             continue
         asset_id = str(stream.get("id") or path)
+        existing_media = media_by_id.get(asset_id)
+        if existing_media is not None:
+            # A recording starts with requested paths so the UI can show the
+            # intended streams immediately. Once the native sidecar exists,
+            # reconcile that same asset to its real file instead of creating a
+            # duplicate media entry.
+            existing_media["path"] = str(path)
+            existing_media["kind"] = str(stream.get("kind", existing_media.get("kind", "video")))
         if asset_id in existing_assets:
             continue
         kind = str(stream.get("kind", "video"))
         start = max(0, int(stream.get("start_us", 0)) - origin)
         end = max(start + 1, int(stream.get("end_us", raw.get("duration_us", project.duration_us))) - origin)
         project.media.append({"id": asset_id, "kind": kind, "path": str(path)})
+        media_by_id[asset_id] = project.media[-1]
         elements.append(make_element(asset_id, kind, start, end, track=track_for_kind(kind), label=path.name))
         added += 1
         project.duration_us = max(project.duration_us, end)

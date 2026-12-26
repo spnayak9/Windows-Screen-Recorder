@@ -17,7 +17,7 @@
   auto-zoom, manual keyframes, and export-plan actions, plus a Tkinter
   development fallback.
 - Headless `--demo` and `--export-plan` CLI commands.
-- 32 Python unit tests and a PowerShell check script.
+- 35 Python unit tests and a PowerShell check script.
 - C++20 native session/telemetry core with standalone CTest target.
 - Visual Studio x64 Debug and Release builds verified; `screen_studio\capture_engine.cp313-win_amd64.pyd` loads through `NativeCaptureAdapter`.
 - Native adapter round-trip and offscreen UI capture-cycle tests pass.
@@ -29,8 +29,9 @@
 - Native Media Foundation camera enumeration (stable symbolic links and media
   modes), WASAPI/MMDevice audio endpoint enumeration, and Media Foundation
   encoder inventory exposed to the PySide6 UI.
-- FFmpeg-free MP4 stream-copy export for an unchanged native recording. The
-  older FFmpeg export command remains opt-in for compatibility.
+- Native Media Foundation MP4 stream-copy export for an unchanged recording and
+  native decoded/cropped/re-encoded export for edited recordings. No external
+  media process is used by the application.
 - Unified JSON timeline elements now back the editor tracks. Project files can
   be imported, placed, removed, edited, nudged, and reordered from a timeline
   context menu; a capture-session manifest records QPC-relative stream timing
@@ -41,9 +42,14 @@
 - A recording HUD provides pause/resume, stop, duration, and settings controls.
   Windows requests `WDA_EXCLUDEFROMCAPTURE` for the HUD so it remains visible
   to the operator but is excluded from WGC frames.
-- Edited projects with auto-zoom regions are routed to a transform-aware export
-  command instead of silently copying the raw MP4; the shared render plan
-  remains the contract for the future native compositor.
+- Edited projects with auto-zoom regions are routed to the native Media
+  Foundation renderer. It reads RGB32 frames through an IMFSourceReader,
+  applies the shared smooth entry/exit camera model, crops/scales each frame,
+  and writes H.264 through an IMFSinkWriter. Manual keyframes and still-cursor
+  mode are supported at the native export boundary.
+- Native camera capture writes `camera.mp4` using Media Foundation and native
+  WASAPI loopback/microphone capture writes independent PCM WAV sidecars. The
+  capture-session JSON records their synchronized QPC-relative timeline.
 - The editor's right pane is now dedicated to project files, including recorded
   screen media, requested auxiliary streams, the capture sync manifest, import,
   timeline placement, and Auto-sync. Capture/cursor/camera/audio/canvas/export
@@ -60,9 +66,8 @@ The project virtual environment contains CMake, Ninja, pybind11, PySide6, and py
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
-The remaining production media work is native WASAPI system/microphone tracks
-and camera stream muxing into the Media Foundation container, plus a native
-frame compositor for smoothed cursor sprites, background/padding, and zoom
-transforms. The native capture/session boundary and device capability contracts
-are in place; requested camera/audio streams are currently represented in the
-session manifest until those native muxers are completed.
+Remaining production work is native multi-stream muxing of camera/audio into a
+single edited MP4, GPU compositing for webcam/background/padding layers, and
+cursor sprite rendering from the captured cursor icon states. The individual
+native camera/audio sidecars and auto-sync manifest are implemented now, so
+they can be inspected and placed independently in the editor.

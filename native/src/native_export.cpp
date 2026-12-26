@@ -1,0 +1,527 @@
+#include "studio_native/native_export.hpp"
+
+#ifdef _WIN32
+
+#include <windows.h>
+#include <codecapi.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <sstream>
+
+using Microsoft::WRL::ComPtr;
+
+namespace studio_native {
+namespace {
+
+std::string hresult_text(HRESULT value) {
+    std::ostringstream out;
+    out << "0x" << std::hex << std::uppercase << static_cast<unsigned long>(value);
+    return out.str();
+}
+
+double clamp01(double value) {
+    return std::clamp(value, 0.0, 1.0);
+}
+
+double smoothstep(double value) {
+    const double t = clamp01(value);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+struct CameraState {
+    double u{0.5};
+    double v{0.5};
+    double scale{1.0};
+};
+
+CameraState normalized_state(CameraState state) {
+    state.scale = std::max(1.0, state.scale);
+    const double half = 1.0 / (2.0 * state.scale);
+    state.u = std::clamp(state.u, half, 1.0 - half);
+    state.v = std::clamp(state.v, half, 1.0 - half);
+    return state;
+}
+
+CameraState interpolate(CameraState left, CameraState right, double amount) {
+    const double t = smoothstep(amount);
+    return normalized_state({
+        left.u + (right.u - left.u) * t,
+        left.v + (right.v - left.v) * t,
+        left.scale + (right.scale - left.scale) * t,
+    });
+}
+
+CameraState camera_at(
+    std::int64_t time_us,
+    const std::vector<NativeZoomRegion>& regions,
+    const std::vector<NativeZoomKeyframe>& keyframes) {
+    if (!keyframes.empty()) {
+        if (time_us <= keyframes.front().time_us) {
+            return normalized_state({keyframes.front().u, keyframes.front().v, keyframes.front().scale});
+        }
+        if (time_us >= keyframes.back().time_us) {
+            return normalized_state({keyframes.back().u, keyframes.back().v, keyframes.back().scale});
+        }
+        for (std::size_t index = 1; index < keyframes.size(); ++index) {
+            const auto& left = keyframes[index - 1];
+            const auto& right = keyframes[index];
+            if (time_us <= right.time_us) {
+                const auto span = std::max<std::int64_t>(1, right.time_us - left.time_us);
+                return interpolate(
+                    {left.u, left.v, left.scale},
+                    {right.u, right.v, right.scale},
+                    static_cast<double>(time_us - left.time_us) / static_cast<double>(span));
+            }
+        }
+    }
+
+    const CameraState neutral{};
+    for (std::size_t index = 0; index < regions.size(); ++index) {
+        const auto& region = regions[index];
+        if (time_us < region.start_us) return neutral;
+        if (time_us <= region.end_us) {
+            const auto duration = std::max<std::int64_t>(1, region.end_us - region.start_us);
+            const auto entry = std::min<std::int64_t>(350'000, std::max<std::int64_t>(60'000, duration / 4));
+            const auto exit_span = std::min<std::int64_t>(450'000, std::max<std::int64_t>(80'000, duration / 4));
+            const CameraState target = normalized_state({region.u, region.v, region.scale});
+            CameraState next = neutral;
+            if (index + 1 < regions.size()) {
+                const auto& following = regions[index + 1];
+                if (following.start_us - region.end_us <= 900'000) {
+                    next = normalized_state({following.u, following.v, following.scale});
+                }
+            }
+            if (time_us < region.start_us + entry) {
+                return interpolate(neutral, target,
+                    static_cast<double>(time_us - region.start_us) / static_cast<double>(entry));
+            }
+            if (time_us > region.end_us - exit_span) {
+                return interpolate(target, next,
+                    static_cast<double>(time_us - (region.end_us - exit_span)) / static_cast<double>(exit_span));
+            }
+            return target;
+        }
+    }
+    return neutral;
+}
+
+void crop_and_scale(
+    const std::uint8_t* source,
+    int source_width,
+    int source_height,
+    int source_stride,
+    std::uint8_t* destination,
+    int destination_width,
+    int destination_height,
+    CameraState state,
+    bool still_cursor) {
+    state = normalized_state(state);
+    const int crop_width = std::max(1, std::min(source_width, static_cast<int>(std::lround(source_width / state.scale))));
+    const int crop_height = std::max(1, std::min(source_height, static_cast<int>(std::lround(source_height / state.scale))));
+    const int center_x = static_cast<int>(std::lround(state.u * source_width));
+    const int center_y = static_cast<int>(std::lround(state.v * source_height));
+    const int left = std::clamp(center_x - crop_width / 2, 0, source_width - crop_width);
+    const int top = std::clamp(center_y - crop_height / 2, 0, source_height - crop_height);
+    for (int y = 0; y < destination_height; ++y) {
+        const int source_y = std::clamp(top + static_cast<int>((static_cast<double>(y) + 0.5) * crop_height / destination_height), 0, source_height - 1);
+        const auto* source_row = source + static_cast<std::size_t>(source_y) * source_stride;
+        auto* destination_row = destination + static_cast<std::size_t>(y) * destination_width * 4;
+        for (int x = 0; x < destination_width; ++x) {
+            const int source_x = std::clamp(left + static_cast<int>((static_cast<double>(x) + 0.5) * crop_width / destination_width), 0, source_width - 1);
+            std::memcpy(destination_row + static_cast<std::size_t>(x) * 4, source_row + static_cast<std::size_t>(source_x) * 4, 4);
+        }
+    }
+    if (still_cursor) {
+        const int cx = destination_width / 2;
+        const int cy = destination_height / 2;
+        for (int y = std::max(0, cy - 5); y < std::min(destination_height, cy + 5); ++y) {
+            for (int x = std::max(0, cx - 5); x < std::min(destination_width, cx + 5); ++x) {
+                if (std::abs(x - cx) <= 1 || std::abs(y - cy) <= 1) {
+                    auto* pixel = destination + (static_cast<std::size_t>(y) * destination_width + x) * 4;
+                    pixel[0] = 255; pixel[1] = 255; pixel[2] = 255; pixel[3] = 255;
+                }
+            }
+        }
+    }
+}
+
+struct AudioOutput {
+    ComPtr<IMFSourceReader> reader;
+    DWORD writer_stream{0};
+    bool end_of_stream{false};
+    ComPtr<IMFSample> pending;
+    LONGLONG pending_time{0};
+};
+
+struct VideoOverlay {
+    ComPtr<IMFSourceReader> reader;
+    UINT32 width{0};
+    UINT32 height{0};
+    bool end_of_stream{false};
+    ComPtr<IMFSample> pending;
+    LONGLONG pending_time{0};
+    std::vector<std::uint8_t> pixels;
+};
+
+bool read_video_overlay_until(VideoOverlay& overlay, LONGLONG limit, std::string& error) {
+    while (!overlay.end_of_stream) {
+        DWORD flags = 0; LONGLONG timestamp = 0;
+        ComPtr<IMFSample> sample;
+        if (overlay.pending) {
+            sample = std::move(overlay.pending);
+            timestamp = overlay.pending_time;
+        } else {
+            const HRESULT hr = overlay.reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &timestamp, &sample);
+            if (FAILED(hr)) { error = "Native camera overlay decode failed: " + hresult_text(hr); return false; }
+            if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) { overlay.end_of_stream = true; return true; }
+            if (!sample) continue;
+        }
+        if (timestamp > limit) {
+            overlay.pending = std::move(sample);
+            overlay.pending_time = timestamp;
+            return true;
+        }
+        ComPtr<IMFMediaBuffer> buffer;
+        if (FAILED(sample->ConvertToContiguousBuffer(&buffer))) { error = "Native camera overlay frame conversion failed."; return false; }
+        BYTE* data = nullptr; DWORD max_length = 0, current_length = 0;
+        if (FAILED(buffer->Lock(&data, &max_length, &current_length))) { error = "Native camera overlay frame lock failed."; return false; }
+        const std::size_t bytes = static_cast<std::size_t>(overlay.width) * overlay.height * 4;
+        if (current_length < bytes) {
+            buffer->Unlock();
+            error = "Native camera overlay returned a truncated frame.";
+            return false;
+        }
+        overlay.pixels.assign(data, data + bytes);
+        buffer->Unlock();
+    }
+    return true;
+}
+
+void composite_overlay(std::vector<std::uint8_t>& destination, int destination_width, int destination_height, const VideoOverlay& overlay,
+    const NativeVideoOverlay& placement) {
+    if (overlay.pixels.empty()) return;
+    const int left = std::clamp(static_cast<int>(std::lround(placement.x * destination_width)), 0, destination_width - 1);
+    const int top = std::clamp(static_cast<int>(std::lround(placement.y * destination_height)), 0, destination_height - 1);
+    const int width = std::max(1, std::min(destination_width - left, static_cast<int>(std::lround(placement.width * destination_width))));
+    const int height = std::max(1, std::min(destination_height - top, static_cast<int>(std::lround(placement.height * destination_height))));
+    for (int y = 0; y < height; ++y) {
+        const int source_y = std::min<int>(overlay.height - 1, static_cast<int>((static_cast<double>(y) + 0.5) * overlay.height / height));
+        for (int x = 0; x < width; ++x) {
+            const int source_x = std::min<int>(overlay.width - 1, static_cast<int>((static_cast<double>(x) + 0.5) * overlay.width / width));
+            const auto* source = overlay.pixels.data() + (static_cast<std::size_t>(source_y) * overlay.width + source_x) * 4;
+            auto* target = destination.data() + (static_cast<std::size_t>(top + y) * destination_width + left + x) * 4;
+            std::memcpy(target, source, 4);
+        }
+    }
+}
+
+bool write_audio_until(AudioOutput& audio, IMFSinkWriter* writer, LONGLONG limit, bool drain, std::string& error) {
+    for (;;) {
+        if (audio.pending) {
+            if (!drain && audio.pending_time > limit) return true;
+            const HRESULT write_hr = writer->WriteSample(audio.writer_stream, audio.pending.Get());
+            if (FAILED(write_hr)) {
+                error = "Native AAC audio write failed: " + hresult_text(write_hr);
+                return false;
+            }
+            audio.pending.Reset();
+            continue;
+        }
+        if (audio.end_of_stream) return true;
+        DWORD flags = 0; LONGLONG timestamp = 0;
+        ComPtr<IMFSample> sample;
+        const HRESULT read_hr = audio.reader->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, &timestamp, &sample);
+        if (FAILED(read_hr)) {
+            error = "Native audio decode failed: " + hresult_text(read_hr);
+            return false;
+        }
+        if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
+            audio.end_of_stream = true;
+            continue;
+        }
+        if (!sample) continue;
+        audio.pending = std::move(sample);
+        audio.pending_time = std::max<LONGLONG>(0, timestamp);
+    }
+}
+
+bool fail(std::string& error, const std::string& message) {
+    error = message;
+    return false;
+}
+
+}  // namespace
+
+bool export_video_with_zoom(
+    const std::filesystem::path& input_path,
+    const std::filesystem::path& output_path,
+    int output_width,
+    int output_height,
+    int output_fps,
+    const std::vector<NativeZoomRegion>& regions,
+    const std::vector<NativeZoomKeyframe>& keyframes,
+    const std::vector<NativeAudioTrack>& audio_tracks,
+    const std::vector<NativeVideoOverlay>& video_overlays,
+    bool still_cursor,
+    bool prefer_hardware,
+    std::string& error) {
+    error.clear();
+    const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool owns_com = SUCCEEDED(com_hr);
+    if (FAILED(com_hr) && com_hr != RPC_E_CHANGED_MODE) return fail(error, "COM initialization failed: " + hresult_text(com_hr));
+    const HRESULT mf_hr = MFStartup(MF_VERSION);
+    if (FAILED(mf_hr)) {
+        if (owns_com) CoUninitialize();
+        return fail(error, "Media Foundation initialization failed: " + hresult_text(mf_hr));
+    }
+
+    ComPtr<IMFSourceReader> reader;
+    ComPtr<IMFSinkWriter> writer;
+    bool success = false;
+    do {
+        ComPtr<IMFAttributes> reader_attributes;
+        if (FAILED(MFCreateAttributes(&reader_attributes, 2))) { error = "MFCreateAttributes for source reader failed."; break; }
+        reader_attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+        reader_attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, FALSE);
+        HRESULT hr = MFCreateSourceReaderFromURL(input_path.wstring().c_str(), reader_attributes.Get(), &reader);
+        if (FAILED(hr)) { error = "Could not open source video: " + hresult_text(hr); break; }
+        reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+        reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+
+        ComPtr<IMFMediaType> native_type;
+        hr = reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &native_type);
+        if (FAILED(hr)) { error = "Source video has no readable media type: " + hresult_text(hr); break; }
+        UINT32 source_width = 0, source_height = 0;
+        if (FAILED(MFGetAttributeSize(native_type.Get(), MF_MT_FRAME_SIZE, &source_width, &source_height)) || source_width == 0 || source_height == 0) {
+            error = "Source video has no valid frame size."; break;
+        }
+        UINT32 source_fps_num = 0, source_fps_den = 1;
+        MFGetAttributeRatio(native_type.Get(), MF_MT_FRAME_RATE, &source_fps_num, &source_fps_den);
+        const int width = output_width > 0 ? output_width : static_cast<int>(source_width);
+        const int height = output_height > 0 ? output_height : static_cast<int>(source_height);
+        const int fps = output_fps > 0 ? output_fps : static_cast<int>(source_fps_den ? (source_fps_num / source_fps_den) : 60);
+        if (width <= 0 || height <= 0 || fps <= 0) { error = "Invalid native export dimensions or frame rate."; break; }
+
+        ComPtr<IMFMediaType> reader_type;
+        if (FAILED(MFCreateMediaType(&reader_type))) { error = "Could not create RGB32 source type."; break; }
+        reader_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        reader_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+        MFSetAttributeSize(reader_type.Get(), MF_MT_FRAME_SIZE, source_width, source_height);
+        MFSetAttributeRatio(reader_type.Get(), MF_MT_FRAME_RATE, source_fps_num ? source_fps_num : static_cast<UINT32>(fps), source_fps_den ? source_fps_den : 1);
+        MFSetAttributeRatio(reader_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        reader_type->SetUINT32(MF_MT_DEFAULT_STRIDE, source_width * 4);
+        hr = reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, reader_type.Get());
+        if (FAILED(hr)) { error = "Source video could not be converted to RGB32: " + hresult_text(hr); break; }
+
+        std::filesystem::create_directories(output_path.parent_path());
+        ComPtr<IMFAttributes> writer_attributes;
+        if (FAILED(MFCreateAttributes(&writer_attributes, 2))) { error = "MFCreateAttributes for sink writer failed."; break; }
+        writer_attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, prefer_hardware ? TRUE : FALSE);
+        writer_attributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+        hr = MFCreateSinkWriterFromURL(output_path.wstring().c_str(), nullptr, writer_attributes.Get(), &writer);
+        if (FAILED(hr)) { error = "Could not create native MP4 writer: " + hresult_text(hr); break; }
+        ComPtr<IMFMediaType> output_type;
+        if (FAILED(MFCreateMediaType(&output_type))) { error = "Could not create H.264 output type."; break; }
+        output_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        output_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        MFSetAttributeSize(output_type.Get(), MF_MT_FRAME_SIZE, width, height);
+        MFSetAttributeRatio(output_type.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1);
+        MFSetAttributeRatio(output_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        output_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        output_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+        const std::uint64_t pixels_per_second = static_cast<std::uint64_t>(width) * height * fps;
+        const auto bitrate = std::clamp<std::uint64_t>(pixels_per_second / 2, 40'000'000, 160'000'000);
+        output_type->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(std::min<std::uint64_t>(bitrate, std::numeric_limits<UINT32>::max())));
+        DWORD stream_index = 0;
+        hr = writer->AddStream(output_type.Get(), &stream_index);
+        if (FAILED(hr)) { error = "Native H.264 output is unavailable: " + hresult_text(hr); break; }
+        ComPtr<IMFMediaType> input_type;
+        if (FAILED(MFCreateMediaType(&input_type))) { error = "Could not create RGB32 sink type."; break; }
+        input_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        input_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+        MFSetAttributeSize(input_type.Get(), MF_MT_FRAME_SIZE, width, height);
+        MFSetAttributeRatio(input_type.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1);
+        MFSetAttributeRatio(input_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        input_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        input_type->SetUINT32(MF_MT_DEFAULT_STRIDE, width * 4);
+        hr = writer->SetInputMediaType(stream_index, input_type.Get(), nullptr);
+        if (FAILED(hr)) { error = "Native RGB32 output negotiation failed: " + hresult_text(hr); break; }
+
+        std::vector<AudioOutput> audio_outputs;
+        for (const auto& track : audio_tracks) {
+            if (!std::filesystem::is_regular_file(track.input_path)) {
+                error = "Audio sidecar does not exist: " + track.input_path.string();
+                break;
+            }
+            AudioOutput audio;
+            ComPtr<IMFAttributes> audio_reader_attributes;
+            if (FAILED(MFCreateAttributes(&audio_reader_attributes, 1))) { error = "Native audio reader attributes failed."; break; }
+            hr = MFCreateSourceReaderFromURL(track.input_path.wstring().c_str(), audio_reader_attributes.Get(), &audio.reader);
+            if (FAILED(hr)) { error = "Could not open audio sidecar: " + hresult_text(hr); break; }
+            audio.reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+            audio.reader->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+            ComPtr<IMFMediaType> audio_input;
+            hr = audio.reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, &audio_input);
+            if (FAILED(hr)) { error = "Audio sidecar has no readable format: " + hresult_text(hr); break; }
+            UINT32 channels = 2, sample_rate = 48000, bits = 16;
+            audio_input->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &channels);
+            audio_input->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sample_rate);
+            audio_input->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
+            ComPtr<IMFMediaType> pcm_input;
+            if (SUCCEEDED(MFCreateMediaType(&pcm_input))) {
+                pcm_input->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                pcm_input->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+                pcm_input->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels);
+                pcm_input->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate);
+                pcm_input->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+                pcm_input->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, 16);
+                pcm_input->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * 2);
+                pcm_input->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sample_rate * channels * 2);
+                if (SUCCEEDED(audio.reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, pcm_input.Get()))) {
+                    audio.reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, &audio_input);
+                    bits = 16;
+                }
+            }
+            ComPtr<IMFMediaType> audio_output;
+            if (FAILED(MFCreateMediaType(&audio_output))) { error = "AAC output type allocation failed."; break; }
+            audio_output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            audio_output->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+            audio_output->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels);
+            audio_output->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate);
+            audio_output->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
+            audio_output->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            audio_output->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24'000);
+            audio_output->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE);
+            audio_output->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
+            audio_output->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+            audio_output->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
+            hr = writer->AddStream(audio_output.Get(), &audio.writer_stream);
+            if (FAILED(hr)) { error = "Native AAC stream creation failed: " + hresult_text(hr); break; }
+            hr = writer->SetInputMediaType(audio.writer_stream, audio_input.Get(), nullptr);
+            if (FAILED(hr)) { error = "Native PCM-to-AAC negotiation failed: " + hresult_text(hr); break; }
+            audio_outputs.push_back(std::move(audio));
+        }
+        if (!error.empty()) break;
+
+        std::vector<VideoOverlay> overlays;
+        for (const auto& placement : video_overlays) {
+            if (!std::filesystem::is_regular_file(placement.input_path)) {
+                error = "Camera overlay sidecar does not exist: " + placement.input_path.string();
+                break;
+            }
+            VideoOverlay overlay;
+            ComPtr<IMFAttributes> overlay_attributes;
+            if (FAILED(MFCreateAttributes(&overlay_attributes, 1))) { error = "Camera overlay reader attributes failed."; break; }
+            overlay_attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+            hr = MFCreateSourceReaderFromURL(placement.input_path.wstring().c_str(), overlay_attributes.Get(), &overlay.reader);
+            if (FAILED(hr)) { error = "Could not open camera overlay: " + hresult_text(hr); break; }
+            overlay.reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+            overlay.reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+            ComPtr<IMFMediaType> native_overlay_type;
+            hr = overlay.reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &native_overlay_type);
+            if (FAILED(hr) || FAILED(MFGetAttributeSize(native_overlay_type.Get(), MF_MT_FRAME_SIZE, &overlay.width, &overlay.height))) {
+                error = "Camera overlay has no readable video format."; break;
+            }
+            UINT32 overlay_num = 30, overlay_den = 1;
+            MFGetAttributeRatio(native_overlay_type.Get(), MF_MT_FRAME_RATE, &overlay_num, &overlay_den);
+            ComPtr<IMFMediaType> rgb_type;
+            if (FAILED(MFCreateMediaType(&rgb_type))) { error = "Camera overlay RGB32 type allocation failed."; break; }
+            rgb_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            rgb_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+            MFSetAttributeSize(rgb_type.Get(), MF_MT_FRAME_SIZE, overlay.width, overlay.height);
+            MFSetAttributeRatio(rgb_type.Get(), MF_MT_FRAME_RATE, overlay_num, overlay_den ? overlay_den : 1);
+            MFSetAttributeRatio(rgb_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+            rgb_type->SetUINT32(MF_MT_DEFAULT_STRIDE, overlay.width * 4);
+            hr = overlay.reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, rgb_type.Get());
+            if (FAILED(hr)) { error = "Camera overlay RGB32 negotiation failed: " + hresult_text(hr); break; }
+            overlays.push_back(std::move(overlay));
+        }
+        if (!error.empty()) break;
+        hr = writer->BeginWriting();
+        if (FAILED(hr)) { error = "Native MP4 writer could not begin: " + hresult_text(hr); break; }
+
+        std::int64_t frame_index = 0;
+        for (;;) {
+            DWORD stream_flags = 0;
+            LONGLONG timestamp = 0;
+            ComPtr<IMFSample> sample;
+            hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &stream_flags, &timestamp, &sample);
+            if (FAILED(hr)) { error = "Native source decode failed: " + hresult_text(hr); break; }
+            if ((stream_flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) break;
+            if (!sample) continue;
+            ComPtr<IMFMediaBuffer> source_buffer;
+            if (FAILED(sample->ConvertToContiguousBuffer(&source_buffer))) { error = "Could not access decoded video frame."; break; }
+            BYTE* source_data = nullptr; DWORD source_max = 0, source_current = 0;
+            if (FAILED(source_buffer->Lock(&source_data, &source_max, &source_current))) { error = "Could not lock decoded video frame."; break; }
+            const std::int64_t time_us = timestamp > 0 ? static_cast<std::int64_t>(timestamp / 10) : frame_index * 1'000'000LL / fps;
+            std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * 4);
+            crop_and_scale(source_data, static_cast<int>(source_width), static_cast<int>(source_height), static_cast<int>(source_width) * 4,
+                pixels.data(), width, height, camera_at(time_us, regions, keyframes), still_cursor);
+            source_buffer->Unlock();
+            const LONGLONG output_time = frame_index * 10'000'000LL / fps;
+            for (std::size_t overlay_index = 0; overlay_index < overlays.size(); ++overlay_index) {
+                if (!read_video_overlay_until(overlays[overlay_index], output_time, error)) break;
+                composite_overlay(pixels, width, height, overlays[overlay_index], video_overlays[overlay_index]);
+            }
+            if (!error.empty()) break;
+            for (auto& audio : audio_outputs) {
+                if (!write_audio_until(audio, writer.Get(), output_time, false, error)) break;
+            }
+            if (!error.empty()) break;
+            ComPtr<IMFMediaBuffer> destination_buffer;
+            if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(pixels.size()), &destination_buffer))) { error = "Could not allocate output video frame."; break; }
+            BYTE* destination_data = nullptr; DWORD destination_max = 0, destination_current = 0;
+            if (FAILED(destination_buffer->Lock(&destination_data, &destination_max, &destination_current))) { error = "Could not lock output video frame."; break; }
+            std::memcpy(destination_data, pixels.data(), pixels.size());
+            destination_buffer->Unlock();
+            destination_buffer->SetCurrentLength(static_cast<DWORD>(pixels.size()));
+            ComPtr<IMFSample> destination_sample;
+            if (FAILED(MFCreateSample(&destination_sample))) { error = "Could not create output video sample."; break; }
+            destination_sample->AddBuffer(destination_buffer.Get());
+            destination_sample->SetSampleTime(output_time);
+            destination_sample->SetSampleDuration(10'000'000LL / fps);
+            hr = writer->WriteSample(stream_index, destination_sample.Get());
+            if (FAILED(hr)) { error = "Native MP4 frame write failed: " + hresult_text(hr); break; }
+            ++frame_index;
+        }
+        if (!error.empty()) break;
+        for (auto& audio : audio_outputs) {
+            if (!write_audio_until(audio, writer.Get(), 0, true, error)) break;
+        }
+        if (!error.empty()) break;
+        hr = writer->Finalize();
+        if (FAILED(hr)) { error = "Native MP4 finalization failed: " + hresult_text(hr); break; }
+        success = true;
+    } while (false);
+    writer.Reset();
+    reader.Reset();
+    MFShutdown();
+    if (owns_com) CoUninitialize();
+    return success;
+}
+
+}  // namespace studio_native
+
+#else
+
+namespace studio_native {
+bool export_video_with_zoom(
+    const std::filesystem::path&, const std::filesystem::path&, int, int, int,
+    const std::vector<NativeZoomRegion>&, const std::vector<NativeZoomKeyframe>&,
+    const std::vector<NativeAudioTrack>&,
+    const std::vector<NativeVideoOverlay>&,
+    bool, bool, std::string& error) {
+    error = "Native Media Foundation export is only available on Windows.";
+    return false;
+}
+}  // namespace studio_native
+
+#endif

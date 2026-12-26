@@ -385,6 +385,7 @@ public:
     LARGE_INTEGER qpc_frequency{};
     UINT32 width{0};
     UINT32 height{0};
+    std::unique_ptr<NativeAuxCapture> auxiliary;
 
     static LRESULT CALLBACK mouse_proc(int code, WPARAM message, LPARAM data) {
         if (code == HC_ACTION) {
@@ -672,6 +673,9 @@ bool NativeCaptureSession::start(const CaptureRequest& request, std::string& err
     const HRESULT mf_hr = MFStartup(MF_VERSION);
     if (FAILED(mf_hr)) { error = "Media Foundation initialization failed: " + hresult_text(mf_hr); return false; }
     impl_->mf_initialized = true;
+    QueryPerformanceCounter(&impl_->qpc_start);
+    impl_->auxiliary = std::make_unique<NativeAuxCapture>();
+    if (!impl_->auxiliary->start(impl_->request, error)) return false;
     D3D_FEATURE_LEVEL feature_level{};
     const HRESULT d3d_hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         nullptr, 0, D3D11_SDK_VERSION, &impl_->d3d_device, &feature_level, &impl_->context);
@@ -710,7 +714,6 @@ bool NativeCaptureSession::start(const CaptureRequest& request, std::string& err
     impl_->frame_token = impl_->frame_pool.FrameArrived({impl_.get(), &Impl::on_frame});
     impl_->capture_session = impl_->frame_pool.CreateCaptureSession(impl_->item);
     try { impl_->capture_session.IsCursorCaptureEnabled(false); } catch (...) { /* older Windows builds may not expose the property */ }
-    QueryPerformanceCounter(&impl_->qpc_start);
     impl_->capture_session.StartCapture();
     return true;
 }
@@ -753,10 +756,13 @@ bool NativeCaptureSession::stop(std::string& error, std::int64_t requested_durat
     }
     impl_->queue_cv.notify_all();
     if (impl_->writer_thread.joinable()) impl_->writer_thread.join();
+    std::string auxiliary_error;
+    if (impl_->auxiliary && !impl_->auxiliary->stop(auxiliary_error) && error.empty()) error = auxiliary_error;
+    impl_->auxiliary.reset();
     impl_->capture_session = nullptr;
     impl_->frame_pool = nullptr;
     impl_->item = nullptr;
-    const bool failed = impl_->writer_failed || !impl_->error.empty();
+    const bool failed = impl_->writer_failed || !impl_->error.empty() || !error.empty();
     if (failed) error = impl_->error.empty() ? "Native Media Foundation capture failed." : impl_->error;
     if (impl_->com_initialized) { CoUninitialize(); impl_->com_initialized = false; }
     if (impl_->mf_initialized) { MFShutdown(); impl_->mf_initialized = false; }

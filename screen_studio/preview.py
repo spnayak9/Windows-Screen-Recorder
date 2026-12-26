@@ -33,12 +33,20 @@ class PreviewWidget(QWidget):
         self.time_us = 0
         self._video_source = ""
         self._video_image = QImage()
+        self._camera_source = ""
+        self._camera_image = QImage()
         self._player = QMediaPlayer(self) if QMediaPlayer is not None else None
         self._sink = QVideoSink(self) if QVideoSink is not None else None
+        self._camera_player = QMediaPlayer(self) if QMediaPlayer is not None else None
+        self._camera_sink = QVideoSink(self) if QVideoSink is not None else None
         if self._player is not None and self._sink is not None:
             self._player.setVideoSink(self._sink)
             self._sink.videoFrameChanged.connect(self._on_video_frame)
             self._player.pause()
+        if self._camera_player is not None and self._camera_sink is not None:
+            self._camera_player.setVideoSink(self._camera_sink)
+            self._camera_sink.videoFrameChanged.connect(self._on_camera_frame)
+            self._camera_player.pause()
         self.setMinimumSize(480, 270)
         self.setMouseTracking(True)
 
@@ -47,6 +55,10 @@ class PreviewWidget(QWidget):
         source = ""
         if project is not None:
             source = str(next((item.get("path", "") for item in project.media if item.get("kind") == "screen"), ""))
+        camera_source = ""
+        if project is not None:
+            camera_media = next((item for item in project.media if item.get("kind") == "camera"), None)
+            camera_source = str(camera_media.get("path", "")) if camera_media else ""
         if source != self._video_source:
             self._video_source = source
             self._video_image = QImage()
@@ -56,12 +68,23 @@ class PreviewWidget(QWidget):
                 else:
                     self._player.setSource(QUrl())
                 self._player.pause()
+        if camera_source != self._camera_source:
+            self._camera_source = camera_source
+            self._camera_image = QImage()
+            if self._camera_player is not None:
+                if camera_source and not camera_source.startswith(("synthetic://", "native://")):
+                    self._camera_player.setSource(QUrl.fromLocalFile(camera_source))
+                else:
+                    self._camera_player.setSource(QUrl())
+                self._camera_player.pause()
         self.update()
 
     def set_time(self, time_us: int) -> None:
         self.time_us = max(0, int(time_us))
         if self._player is not None and self._video_source and not self._video_source.startswith("synthetic://"):
             self._player.setPosition(self.time_us // 1000)
+        if self._camera_player is not None and self._camera_source and not self._camera_source.startswith(("synthetic://", "native://")):
+            self._camera_player.setPosition(self.time_us // 1000)
         self.update()
 
     def _on_video_frame(self, frame) -> None:
@@ -71,6 +94,15 @@ class PreviewWidget(QWidget):
             return
         if not image.isNull():
             self._video_image = image
+            self.update()
+
+    def _on_camera_frame(self, frame) -> None:
+        try:
+            image = frame.toImage()
+        except (AttributeError, RuntimeError):
+            return
+        if not image.isNull():
+            self._camera_image = image
             self.update()
 
     def _content_rect(self) -> QRectF:
@@ -158,10 +190,9 @@ class PreviewWidget(QWidget):
                 painter.setPen(QPen(QColor(47, 128, 237, 180), 3))
                 painter.drawEllipse(QPointF(x, y), radius, radius)
 
-        # Webcam is an editor overlay, independent of the source crop. The
-        # synthetic surface is intentional until the native camera stream is
-        # attached to the render graph; its geometry and styling are already
-        # persisted in the project and used by the export plan.
+        # Webcam is an editor overlay, independent of the source crop. A real
+        # native camera sidecar is preferred; the placeholder remains only for
+        # projects that request a camera before a successful capture exists.
         webcam = next((item for item in project.overlays if item.get("kind") == "webcam"), None)
         if webcam:
             start = int(webcam.get("start_us", 0))
@@ -174,11 +205,15 @@ class PreviewWidget(QWidget):
                 painter.setPen(QPen(QColor("#0f172a"), 3))
                 painter.setBrush(QColor("#26354a"))
                 painter.drawRoundedRect(QRectF(left, top, width, height), 12, 12)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor("#3d6d91"))
-                painter.drawEllipse(QPointF(left + width * 0.5, top + height * 0.39), width * 0.12, height * 0.17)
-                painter.setBrush(QColor("#5c9ac2"))
-                painter.drawEllipse(QRectF(left + width * 0.26, top + height * 0.48, width * 0.48, height * 0.4))
+                image_rect = QRectF(left + 3, top + 3, width - 6, height - 6)
+                if not self._camera_image.isNull():
+                    painter.drawImage(image_rect, self._camera_image)
+                else:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor("#3d6d91"))
+                    painter.drawEllipse(QPointF(left + width * 0.5, top + height * 0.39), width * 0.12, height * 0.17)
+                    painter.setBrush(QColor("#5c9ac2"))
+                    painter.drawEllipse(QRectF(left + width * 0.26, top + height * 0.48, width * 0.48, height * 0.4))
                 painter.setPen(QColor("#e6edf5"))
                 painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
                 painter.drawText(QRectF(left + 8, top + 8, width - 16, 16), "WEBCAM")

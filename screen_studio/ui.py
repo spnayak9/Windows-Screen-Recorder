@@ -1418,7 +1418,7 @@ class ScreenStudioWindow(QMainWindow):
         self._capture_paused = False
         media = [{"id": "screen-1", "kind": "screen", "path": str(output_file)}]
         if self.webcam_enabled.isChecked() and isinstance(camera, dict):
-            media.append({"id": "camera-1", "kind": "camera", "path": "native://camera", "device_id": camera.get("device_id", "")})
+            media.append({"id": "camera-1", "kind": "camera", "path": str(capture_dir / "camera.mp4"), "device_id": camera.get("device_id", ""), "requested": True})
         audio_tracks = []
         if self.system_audio_checkbox.isChecked():
             audio_tracks.append({"id": "system-audio", "kind": "system", "path": str(capture_dir / "system-audio.wav"), "start_us": 0, "end_us": 1})
@@ -1577,8 +1577,8 @@ class ScreenStudioWindow(QMainWindow):
         if not filename:
             return
         try:
-            result = export_project(self.project, filename, run_ffmpeg=False)
-            if result.backend in {"native-copy", "ffmpeg"}:
+            result = export_project(self.project, filename)
+            if result.backend in {"native-copy", "native-render"}:
                 self.statusBar().showMessage(f"Exported {result.output_path}")
             else:
                 self.statusBar().showMessage(f"No playable source; wrote {result.render_plan_path}")

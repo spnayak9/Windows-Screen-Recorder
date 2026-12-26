@@ -1,6 +1,7 @@
 #pragma once
 
 #include "studio_native/core.hpp"
+#include "studio_native/native_aux.hpp"
 
 namespace studio_native {
 

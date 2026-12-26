@@ -1,8 +1,12 @@
 #include "studio_native/core.hpp"
 #include "studio_native/native_media.hpp"
+#include "studio_native/native_export.hpp"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl/filesystem.h>
+
+#include <algorithm>
+#include <stdexcept>
 
 namespace py = pybind11;
 using namespace studio_native;
@@ -63,4 +67,57 @@ PYBIND11_MODULE(capture_engine, module) {
         py::call_guard<py::gil_scoped_release>());
     module.def("enumerate_encoders_json", &enumerate_native_encoders_json,
         py::call_guard<py::gil_scoped_release>());
+    module.def("export_video_with_zoom", [](const std::string& input_path,
+        const std::string& output_path, int width, int height, int fps,
+        const py::list& region_items, const py::list& keyframe_items,
+        const py::list& audio_items,
+        const py::list& overlay_items,
+        bool still_cursor, bool prefer_hardware) {
+        std::vector<NativeZoomRegion> regions;
+        for (const auto& item : region_items) {
+            const auto value = item.cast<py::dict>();
+            NativeZoomRegion region;
+            if (value.contains("start_us")) region.start_us = value["start_us"].cast<std::int64_t>();
+            if (value.contains("end_us")) region.end_us = value["end_us"].cast<std::int64_t>();
+            if (value.contains("u")) region.u = value["u"].cast<double>();
+            if (value.contains("v")) region.v = value["v"].cast<double>();
+            if (value.contains("scale")) region.scale = value["scale"].cast<double>();
+            regions.push_back(region);
+        }
+        std::vector<NativeZoomKeyframe> keyframes;
+        for (const auto& item : keyframe_items) {
+            const auto value = item.cast<py::dict>();
+            NativeZoomKeyframe keyframe;
+            if (value.contains("time_us")) keyframe.time_us = value["time_us"].cast<std::int64_t>();
+            if (value.contains("u")) keyframe.u = value["u"].cast<double>();
+            if (value.contains("v")) keyframe.v = value["v"].cast<double>();
+            if (value.contains("scale")) keyframe.scale = value["scale"].cast<double>();
+            keyframes.push_back(keyframe);
+        }
+        std::sort(keyframes.begin(), keyframes.end(), [](const auto& left, const auto& right) { return left.time_us < right.time_us; });
+        std::vector<NativeAudioTrack> audio_tracks;
+        for (const auto& item : audio_items) {
+            const auto value = item.cast<py::dict>();
+            if (value.contains("path")) audio_tracks.push_back({value["path"].cast<std::string>()});
+        }
+        std::vector<NativeVideoOverlay> video_overlays;
+        for (const auto& item : overlay_items) {
+            const auto value = item.cast<py::dict>();
+            NativeVideoOverlay overlay;
+            if (value.contains("path")) overlay.input_path = value["path"].cast<std::string>();
+            if (value.contains("x")) overlay.x = value["x"].cast<double>();
+            if (value.contains("y")) overlay.y = value["y"].cast<double>();
+            if (value.contains("width")) overlay.width = value["width"].cast<double>();
+            if (value.contains("height")) overlay.height = value["height"].cast<double>();
+            video_overlays.push_back(overlay);
+        }
+        std::string error;
+        py::gil_scoped_release release;
+        if (!export_video_with_zoom(input_path, output_path, width, height, fps, regions, keyframes, audio_tracks, video_overlays, still_cursor, prefer_hardware, error)) {
+            throw std::runtime_error(error.empty() ? "Native Media Foundation export failed." : error);
+        }
+        return true;
+    }, py::arg("input_path"), py::arg("output_path"), py::arg("width"), py::arg("height"), py::arg("fps"),
+       py::arg("regions"), py::arg("keyframes"), py::arg("audio_tracks"), py::arg("video_overlays"),
+       py::arg("still_cursor") = false, py::arg("prefer_hardware") = true);
 }

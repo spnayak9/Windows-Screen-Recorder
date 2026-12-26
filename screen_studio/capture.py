@@ -23,7 +23,6 @@ class CaptureRequest:
     window_title: str = ""
     video_codec: str = "libx264"
     output_file: Path | None = None
-    ffmpeg_path: str | None = None
     encoder_name: str = "native_h264_auto"
     quality_mode: str = "high"
     microphone_id: str = ""

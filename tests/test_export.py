@@ -3,52 +3,63 @@ import unittest
 from pathlib import Path
 
 from screen_studio.app import demo_project
-from screen_studio.export import build_ffmpeg_command, export_project
+from unittest.mock import patch
+
+from screen_studio.export import export_project
 from screen_studio.layers import make_element
+from screen_studio.models import CameraRegion
 
 
 class ExportTests(unittest.TestCase):
     def test_synthetic_export_writes_plan_without_fake_video(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "export.mp4"
-            result = export_project(demo_project(), output, run_ffmpeg=False)
+            result = export_project(demo_project(), output)
             self.assertEqual(result.backend, "render-plan")
             self.assertTrue(result.render_plan_path.exists())
             self.assertFalse(output.exists())
 
-    def test_ffmpeg_command_rejects_synthetic_source(self):
-        with self.assertRaises(ValueError):
-            build_ffmpeg_command(demo_project(), Path("export.mp4"))
-
-    def test_ffmpeg_command_rejects_missing_recording(self):
+    def test_edited_export_requires_native_renderer(self):
         project = demo_project()
-        project.media = [{"id": "screen-1", "kind": "screen", "path": "missing-screen.mkv"}]
+        project.media = [{"id": "screen-1", "kind": "screen", "path": "missing-screen.mp4"}]
         with self.assertRaises(FileNotFoundError):
-            build_ffmpeg_command(project, Path("export.mp4"))
+            export_project(project, Path("export.mp4"))
 
-    def test_native_mp4_stream_copy_does_not_require_ffmpeg(self):
+    def test_native_mp4_stream_copy_does_not_require_external_tools(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "capture.mp4"
             source.write_bytes(b"native-mp4-placeholder")
             project = demo_project()
             project.media = [{"id": "screen-1", "kind": "screen", "path": str(source)}]
+            project.cameras = []
+            project.cursor = []
             output = root / "export.mp4"
             result = export_project(project, output)
             self.assertEqual(result.backend, "native-copy")
             self.assertEqual(output.read_bytes(), source.read_bytes())
 
-    def test_auto_zoom_export_command_contains_video_transform(self):
+    def test_auto_zoom_export_calls_native_renderer_with_regions(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "capture.mp4"
             source.write_bytes(b"native-mp4-placeholder")
             project = demo_project()
             project.media = [{"id": "screen-1", "kind": "screen", "path": str(source)}]
+            project.cameras = [CameraRegion(1_000_000, 2_000_000, 0.25, 0.5, 1.8)]
             project.elements = [make_element("zoom-1", "autozoom", 1_000_000, 2_000_000)]
-            command = build_ffmpeg_command(project, Path(directory) / "export.mp4", "ffmpeg")
-            self.assertIn("-vf", command)
-            self.assertIn("crop=", command[command.index("-vf") + 1])
-            self.assertIn(r"\,", command[command.index("-vf") + 1])
+            calls = []
+            fake_module = type("Native", (), {"export_video_with_zoom": staticmethod(lambda *args: calls.append(args))})()
+            with patch("screen_studio.export.native_available", return_value=True), patch("screen_studio.export._module", return_value=fake_module):
+                output = Path(directory) / "export.mp4"
+                # The fake native boundary must produce the declared artifact.
+                def fake_export(*args):
+                    calls.append(args)
+                    Path(args[1]).write_bytes(b"native-rendered-mp4")
+                fake_module.export_video_with_zoom = fake_export
+                result = export_project(project, output)
+            self.assertEqual(result.backend, "native-render")
+            self.assertTrue(output.exists())
+            self.assertEqual(calls[0][5][0]["start_us"], 1_000_000)
 
 
 if __name__ == "__main__":
