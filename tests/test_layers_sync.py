@@ -103,6 +103,10 @@ class LayersAndSyncTests(unittest.TestCase):
             self.assertEqual(payload["end_timestamp_utc"], payload["stopped_at_utc"])
             self.assertEqual(payload["streams"][0]["start_qpc_us"], 0)
             self.assertEqual(payload["streams"][0]["end_qpc_us"], 2_000_000)
+            self.assertEqual(payload["cursor"]["start_us"], 0)
+            self.assertEqual(payload["cursor"]["end_us"], 2_000_000)
+            self.assertEqual(payload["cursor"]["start_qpc_us"], 0)
+            self.assertEqual(payload["cursor"]["end_qpc_us"], 2_000_000)
 
     def test_still_cursor_camera_follows_smoothed_cursor(self):
         state = camera_state_for_cursor_mode([], [CursorSample(0, 0.8, 0.2)], 0, mode="still")

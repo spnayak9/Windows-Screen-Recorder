@@ -109,8 +109,17 @@ std::string CaptureEngine::last_error() const {
 
 bool CaptureEngine::write_artifacts(std::int64_t duration_us) {
     try {
+        const auto bounded_duration_us = std::max<std::int64_t>(0, duration_us);
+        const bool has_cursor_samples = !events_.empty();
+        const auto cursor_sample_start_us = has_cursor_samples ? events_.front().time_us : 0;
+        const auto cursor_sample_end_us = has_cursor_samples ? events_.back().time_us : 0;
         std::ofstream telemetry(request_.output_dir / "cursor.telemetry.json", std::ios::binary | std::ios::trunc);
-        telemetry << "{\n  \"version\": 1,\n  \"samples\": [\n";
+        telemetry << "{\n  \"version\": 1,\n  \"clock\": \"QPC-relative-us\",\n"
+                  << "  \"capture_start_us\": 0,\n  \"capture_end_us\": " << bounded_duration_us << ",\n"
+                  << "  \"cursor_capture_start_us\": 0,\n  \"cursor_capture_end_us\": " << bounded_duration_us << ",\n"
+                  << "  \"cursor_sample_start_us\": " << (has_cursor_samples ? std::to_string(cursor_sample_start_us) : "null") << ",\n"
+                  << "  \"cursor_sample_end_us\": " << (has_cursor_samples ? std::to_string(cursor_sample_end_us) : "null") << ",\n"
+                  << "  \"samples\": [\n";
         for (std::size_t i = 0; i < events_.size(); ++i) {
             const auto& event = events_[i];
             telemetry << "    {\"time_us\": " << event.time_us << ", \"u\": " << std::setprecision(10) << event.u
@@ -123,7 +132,9 @@ bool CaptureEngine::write_artifacts(std::int64_t duration_us) {
         std::ofstream manifest(request_.output_dir / "capture.manifest.json", std::ios::binary | std::ios::trunc);
         manifest << "{\n  \"backend\": \"capture_engine_native\",\n  \"source_kind\": \"" << escape_json(request_.source_kind)
                  << "\",\n  \"width\": " << request_.width << ",\n  \"height\": " << request_.height
-                 << ",\n  \"fps\": " << request_.fps << ",\n  \"duration_us\": " << duration_us
+                 << ",\n  \"fps\": " << request_.fps << ",\n  \"duration_us\": " << bounded_duration_us
+                 << ",\n  \"capture_start_us\": 0,\n  \"capture_end_us\": " << bounded_duration_us
+                 << ",\n  \"cursor_capture_start_us\": 0,\n  \"cursor_capture_end_us\": " << bounded_duration_us
                  << ",\n  \"cursor_events\": " << stats_.cursor_events
                  << ",\n  \"dropped_frames\": " << stats_.dropped_frames
                   << ",\n  \"written_frames\": " << stats_.written_frames

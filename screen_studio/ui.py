@@ -3,9 +3,11 @@ from __future__ import annotations
 from array import array
 from datetime import datetime, timezone
 import io
+import os
 from pathlib import Path
 import json
 import shutil
+import tempfile
 import time
 import wave
 from uuid import uuid4
@@ -822,6 +824,7 @@ class ScreenStudioWindow(QMainWindow):
         self._export_worker: ExportWorker | None = None
         self._export_progress: QProgressDialog | None = None
         self._preview_audio_bytes: bytes | None = None
+        self._preview_audio_temp: Path | None = None
         self._preview_audio_pool = QThreadPool(self)
         self._preview_audio_worker: PreviewAudioWorker | None = None
         self._preview_audio_generation = 0
@@ -2091,6 +2094,7 @@ class ScreenStudioWindow(QMainWindow):
             "microphone.wav": capture_dir / "audio" / "microphone.wav",
             "cursor.telemetry.json": capture_dir / "cursor movement" / "cursor.telemetry.json",
             "cursor_events.bin": capture_dir / "cursor movement" / "cursor_events.bin",
+            "cursor_events.meta.json": capture_dir / "cursor movement" / "cursor_events.meta.json",
             "capture.manifest.json": capture_dir / "cursor movement" / "capture.manifest.json",
         }
         for filename, destination in destinations.items():
@@ -2101,6 +2105,44 @@ class ScreenStudioWindow(QMainWindow):
             if destination.exists():
                 destination.unlink()
             shutil.move(str(source), str(destination))
+
+    @staticmethod
+    def _annotate_cursor_artifact(
+        path: Path,
+        *,
+        duration_us: int,
+        capture_id: str,
+        capture_index: int,
+        started_at_utc: str,
+        stopped_at_utc: str,
+    ) -> None:
+        """Persist explicit capture-relative cursor boundaries in sidecars."""
+        if not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = {}
+        samples = payload.get("samples", []) if isinstance(payload, dict) else []
+        sample_times = [int(item.get("time_us", 0)) for item in samples if isinstance(item, dict)]
+        payload.update(
+            {
+                "clock": payload.get("clock", "QPC-relative-us"),
+                "capture_id": capture_id,
+                "capture_index": capture_index,
+                "capture_start_us": 0,
+                "capture_end_us": duration_us,
+                "cursor_capture_start_us": 0,
+                "cursor_capture_end_us": duration_us,
+                "cursor_sample_start_us": min(sample_times) if sample_times else None,
+                "cursor_sample_end_us": max(sample_times) if sample_times else None,
+                "started_at_utc": started_at_utc,
+                "stopped_at_utc": stopped_at_utc,
+                "start_timestamp_utc": started_at_utc,
+                "end_timestamp_utc": stopped_at_utc,
+            }
+        )
+        path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     def _stop_capture(self) -> None:
         if self.capture_engine is None or self.capture_request is None:
@@ -2139,10 +2181,50 @@ class ScreenStudioWindow(QMainWindow):
             camera_dir = request.output_dir / "camera"
             cursor_dir = request.output_dir / "cursor movement"
             sync_dir = request.output_dir / "auto-sync"
+            stopped_at_utc = datetime.now(timezone.utc)
+            started_at_utc = self.capture_started_utc.isoformat() if self.capture_started_utc else stopped_at_utc.isoformat()
+            self._annotate_cursor_artifact(
+                cursor_dir / "cursor.telemetry.json",
+                duration_us=self.project.duration_us,
+                capture_id=self.capture_id,
+                capture_index=self.capture_index,
+                started_at_utc=started_at_utc,
+                stopped_at_utc=stopped_at_utc.isoformat(),
+            )
+            self._annotate_cursor_artifact(
+                cursor_dir / "capture.manifest.json",
+                duration_us=self.project.duration_us,
+                capture_id=self.capture_id,
+                capture_index=self.capture_index,
+                started_at_utc=started_at_utc,
+                stopped_at_utc=stopped_at_utc.isoformat(),
+            )
+            self._annotate_cursor_artifact(
+                cursor_dir / "cursor_events.meta.json",
+                duration_us=self.project.duration_us,
+                capture_id=self.capture_id,
+                capture_index=self.capture_index,
+                started_at_utc=started_at_utc,
+                stopped_at_utc=stopped_at_utc.isoformat(),
+            )
             capture_meta = {
                 "capture_id": self.capture_id,
                 "capture_index": self.capture_index,
                 "capture_label": f"Capture {self.capture_index}",
+                "capture_start_us": 0,
+                "capture_end_us": self.project.duration_us,
+                "started_at_utc": started_at_utc,
+                "ended_at_utc": stopped_at_utc.isoformat(),
+            }
+            cursor_info = {
+                "path": str(cursor_dir / "cursor.telemetry.json"),
+                "clock": "QPC-relative-us",
+                "start_us": 0,
+                "end_us": self.project.duration_us,
+                "start_timestamp_utc": started_at_utc,
+                "end_timestamp_utc": stopped_at_utc.isoformat(),
+                "start_qpc_us": 0,
+                "end_qpc_us": self.project.duration_us,
             }
             streams = [
                 {"id": "screen-1", "kind": "screen", "path": str(request.output_file or request.output_dir / "screen.mp4"), "start_us": 0, "end_us": self.project.duration_us, **capture_meta},
@@ -2160,13 +2242,15 @@ class ScreenStudioWindow(QMainWindow):
                 streams=streams,
                 capture_id=self.capture_id,
                 capture_index=self.capture_index,
-                started_at_utc=self.capture_started_utc.isoformat() if self.capture_started_utc else None,
-                stopped_at_utc=datetime.now(timezone.utc).isoformat(),
+                started_at_utc=started_at_utc,
+                stopped_at_utc=stopped_at_utc.isoformat(),
+                cursor=cursor_info,
             )
             self.project.media.append({"id": f"capture-manifest-{self.capture_index}", "kind": "auto-sync", "path": str(self.capture_manifest_path), **capture_meta})
             for media_id, media_kind, media_path in (
                 (f"cursor-telemetry-{self.capture_index}", "cursor", cursor_dir / "cursor.telemetry.json"),
                 (f"cursor-events-{self.capture_index}", "cursor", cursor_dir / "cursor_events.bin"),
+                (f"cursor-events-meta-{self.capture_index}", "cursor", cursor_dir / "cursor_events.meta.json"),
                 (f"native-capture-manifest-{self.capture_index}", "cursor", cursor_dir / "capture.manifest.json"),
             ):
                 if media_path.is_file():
@@ -2316,13 +2400,37 @@ class ScreenStudioWindow(QMainWindow):
         if generation != self._preview_audio_generation or not self.playing or not isinstance(payload, bytes):
             return
         self._preview_audio_bytes = payload
-        winsound.PlaySound(payload, winsound.SND_MEMORY | winsound.SND_ASYNC)
+        # WinMM does not support SND_ASYNC together with SND_MEMORY.  The
+        # previous combination raised RuntimeError on Windows and killed the
+        # preview worker callback.  Use an exact temporary WAV file instead;
+        # this remains native WinMM playback and lets playback stay async.
+        self._stop_preview_audio_file()
+        try:
+            descriptor, filename = tempfile.mkstemp(prefix="screenstudio-preview-", suffix=".wav")
+            os.close(descriptor)
+            path = Path(filename)
+            path.write_bytes(payload)
+            self._preview_audio_temp = path
+            winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC)
+        except (OSError, RuntimeError) as exc:
+            self._stop_preview_audio_file()
+            self.statusBar().showMessage(f"Preview audio unavailable: {exc}")
 
     def _stop_preview_audio(self) -> None:
         self._preview_audio_generation += 1
         if winsound is not None:
             winsound.PlaySound(None, winsound.SND_PURGE)
         self._preview_audio_bytes = None
+        self._stop_preview_audio_file()
+
+    def _stop_preview_audio_file(self) -> None:
+        path = self._preview_audio_temp
+        self._preview_audio_temp = None
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _export_plan(self) -> None:
         filename, _ = QFileDialog.getSaveFileName(self, "Export render plan", "render-plan.json", "JSON (*.json)")

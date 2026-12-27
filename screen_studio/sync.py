@@ -20,6 +20,7 @@ def write_capture_manifest(
     capture_index: int | None = None,
     started_at_utc: str | None = None,
     stopped_at_utc: str | None = None,
+    cursor: dict[str, Any] | None = None,
 ) -> Path:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -49,6 +50,15 @@ def write_capture_manifest(
         "duration_us": max(1, int(duration_us)),
         "streams": normalized_streams,
     }
+    cursor_payload = dict(cursor or {})
+    cursor_payload.setdefault("clock", "QPC-relative-us")
+    cursor_payload.setdefault("start_us", 0)
+    cursor_payload.setdefault("end_us", max(1, int(duration_us)))
+    cursor_payload.setdefault("start_timestamp_utc", started)
+    cursor_payload.setdefault("end_timestamp_utc", stopped)
+    cursor_payload.setdefault("start_qpc_us", int(cursor_payload["start_us"]))
+    cursor_payload.setdefault("end_qpc_us", int(cursor_payload["end_us"]))
+    payload["cursor"] = cursor_payload
     if capture_id:
         payload["capture_id"] = str(capture_id)
     if capture_index is not None:

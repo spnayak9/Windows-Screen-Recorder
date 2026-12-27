@@ -383,6 +383,7 @@ public:
     std::vector<MouseEventRecord> mouse_events;
     LARGE_INTEGER qpc_start{};
     LARGE_INTEGER qpc_frequency{};
+    LARGE_INTEGER qpc_stop{};
     UINT32 width{0};
     UINT32 height{0};
     std::unique_ptr<NativeAuxCapture> auxiliary;
@@ -435,6 +436,7 @@ public:
             if (mouse_thread_id != 0) PostThreadMessageW(mouse_thread_id, WM_QUIT, 0, 0);
             mouse_thread.join();
         }
+        QueryPerformanceCounter(&qpc_stop);
         const auto path = request.output_dir / "cursor_events.bin";
         std::vector<MouseEventRecord> copy;
         {
@@ -451,6 +453,14 @@ public:
         stream.write(reinterpret_cast<const char*>(&record_size), sizeof(record_size));
         stream.write(reinterpret_cast<const char*>(&count), sizeof(count));
         if (!copy.empty()) stream.write(reinterpret_cast<const char*>(copy.data()), static_cast<std::streamsize>(copy.size() * sizeof(MouseEventRecord)));
+        std::ofstream metadata(request.output_dir / "cursor_events.meta.json", std::ios::binary | std::ios::trunc);
+        if (metadata) {
+            metadata << "{\n  \"format\": \"screenstudio-cursor-qpc\",\n  \"version\": 1,\n"
+                     << "  \"clock\": \"QPC\",\n  \"qpc_start\": " << qpc_start.QuadPart
+                     << ",\n  \"qpc_end\": " << qpc_stop.QuadPart
+                     << ",\n  \"qpc_frequency\": " << qpc_frequency.QuadPart
+                     << ",\n  \"cursor_events_file\": \"cursor_events.bin\"\n}\n";
+        }
     }
 
     void on_frame(Direct3D11CaptureFramePool const& sender, winrt::Windows::Foundation::IInspectable const&) {
