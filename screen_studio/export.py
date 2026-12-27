@@ -17,6 +17,7 @@ from typing import Any
 from .models import Project
 from .native_media import _module, native_available
 from .render_plan import write_render_plan
+from .motion import smooth_cursor
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,13 @@ def _native_transform(project: Project, source: Path, output: Path) -> tuple[str
         )
     width, height = _canvas_size(project)
     fps = max(1, int(project.export.get("fps", 60) or 60))
+    timeline_elements = list(project.elements)
+    zoom_elements = [
+        item for item in timeline_elements
+        if str(item.get("kind", "")).casefold() in {"autozoom", "zoom"}
+        or str(item.get("track", "")).casefold() == "zoom"
+    ]
+    zoom_ranges = [(int(item.get("start_us", 0)), int(item.get("end_us", project.duration_us))) for item in zoom_elements]
     regions = [
         {
             "start_us": int(region.start_us),
@@ -67,6 +75,10 @@ def _native_transform(project: Project, source: Path, output: Path) -> tuple[str
             "scale": float(region.scale),
         }
         for region in project.cameras
+        if zoom_ranges and any(
+            int(region.start_us) < end and int(region.end_us) > start
+            for start, end in zoom_ranges
+        )
     ]
     keyframes = [
         {
@@ -76,10 +88,13 @@ def _native_transform(project: Project, source: Path, output: Path) -> tuple[str
             "scale": float(item.get("scale", 1.0)),
         }
         for item in project.zoom_keyframes
-    ]
+    ] if zoom_elements else []
     warnings: list[str] = []
+    placed_asset_ids = {str(item.get("asset_id")) for item in timeline_elements}
     audio_tracks = []
     for item in project.audio_tracks:
+        if str(item.get("id")) not in placed_asset_ids:
+            continue
         if not item.get("path"):
             continue
         audio_path = Path(str(item.get("path")))
@@ -88,11 +103,22 @@ def _native_transform(project: Project, source: Path, output: Path) -> tuple[str
             continue
         audio_tracks.append({"path": str(audio_path)})
     media_by_id = {str(item.get("id")): item for item in project.media}
+    camera_elements = [
+        item for item in timeline_elements
+        if str(item.get("kind", "")).casefold() in {"camera", "webcam"}
+        or str(item.get("track", "")).casefold() == "camera"
+    ]
     video_overlays = []
     for overlay in project.overlays:
         if str(overlay.get("kind", "")).casefold() != "webcam":
             continue
         media = media_by_id.get(str(overlay.get("asset_id", "camera-1")))
+        camera_element = next(
+            (item for item in camera_elements if str(item.get("asset_id")) == str(overlay.get("asset_id", "camera-1"))),
+            None,
+        )
+        if camera_element is None:
+            continue
         camera_raw = str(media.get("path", "")) if media and media.get("path") else ""
         camera_path = Path(camera_raw) if camera_raw else None
         if camera_path is None or not camera_path.is_file():
@@ -107,7 +133,27 @@ def _native_transform(project: Project, source: Path, output: Path) -> tuple[str
             "y": float(overlay.get("y", 0.66)),
             "width": float(overlay.get("width", 0.22)),
             "height": float(overlay.get("height", 0.165)),
+            "start_us": int(camera_element.get("start_us", overlay.get("start_us", 0))),
+            "end_us": int(camera_element.get("end_us", overlay.get("end_us", project.duration_us))),
+            "fit": str(overlay.get("fit", "fit")),
+            "frame": str(overlay.get("frame", "rounded")),
+            "mirror": bool(overlay.get("mirror", False)),
         })
+    cursor_style = project.style.get("cursor", {})
+    cursor_items = [
+        {
+            "time_us": int(sample.time_us),
+            "u": float(sample.u),
+            "v": float(sample.v),
+            "event": str(sample.event),
+        }
+        for sample in smooth_cursor(project.cursor)
+    ]
+    screen_placed = any(
+        str(item.get("asset_id")) == str(next((media.get("id") for media in project.media if media.get("kind") == "screen"), "screen-1"))
+        and str(item.get("track", "video")).casefold() == "video"
+        for item in timeline_elements
+    )
     prefer_hardware = str(project.export.get("video_codec", "h264")).casefold() not in {"software", "h264_software"}
     exporter(
         str(source),
@@ -119,8 +165,11 @@ def _native_transform(project: Project, source: Path, output: Path) -> tuple[str
         keyframes,
         audio_tracks,
         video_overlays,
-        str(project.cursor_mode).casefold() in {"still", "follow", "cursor-follow"},
+        str(project.cursor_mode).casefold() in {"still", "follow", "cursor-follow"} and screen_placed,
         prefer_hardware,
+        cursor_items if screen_placed else [],
+        str(cursor_style.get("effect", "none")),
+        float(cursor_style.get("size", 1.0)),
     )
     return tuple(warnings)
 
@@ -138,13 +187,9 @@ def export_project(project: Project, output_path: str | Path) -> ExportResult:
     if output.suffix.casefold() != ".mp4":
         raise RuntimeError("Native Media Foundation export currently writes MP4 files only.")
 
-    edited = bool(
-        project.cameras
-        or project.zoom_keyframes
-        or project.cursor_mode.casefold() in {"still", "follow", "cursor-follow"}
-        or any(str(item.get("kind", "")).casefold() in {"autozoom", "zoom"} for item in project.elements)
-        or bool(project.audio_tracks)
-    )
+    # Capture files are library assets. Nothing is rendered until the user
+    # explicitly places an element on a timeline track.
+    edited = bool(project.elements)
     # Write beside the destination and atomically publish only a complete MP4.
     # This prevents a decoder/player from opening a partially finalized file
     # when export fails or when the destination already exists.

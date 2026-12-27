@@ -36,6 +36,8 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QMenu,
+    QProgressBar,
+    QProgressDialog,
     QSplitter,
     QStatusBar,
     QTabWidget,
@@ -76,6 +78,25 @@ class DeviceDiscoveryWorker(QObject):
         try:
             self.finished.emit(enumerate_sources())
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            self.failed.emit(str(exc))
+
+
+class ExportWorker(QObject):
+    """Run the native Media Foundation export without freezing the editor."""
+
+    finished = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, project: Project, output: Path) -> None:
+        super().__init__()
+        self.project = project
+        self.output = output
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            self.finished.emit(export_project(self.project, self.output))
+        except Exception as exc:  # noqa: BLE001 - report native errors to the UI
             self.failed.emit(str(exc))
 
 
@@ -675,6 +696,9 @@ class ScreenStudioWindow(QMainWindow):
         self._discovery_worker: DeviceDiscoveryWorker | None = None
         self._discovered_sources: dict[str, list[dict]] = {}
         self._asset_windows: list[AssetPreviewWindow] = []
+        self._export_thread: QThread | None = None
+        self._export_worker: ExportWorker | None = None
+        self._export_progress: QProgressDialog | None = None
         self._build_ui()
         self.hud = RecordingHud(self)
         self.hud.pauseRequested.connect(self._toggle_capture_pause)
@@ -715,6 +739,11 @@ class ScreenStudioWindow(QMainWindow):
         self.setMinimumSize(900, 650)
         self.resize(1280, 800)
         self.setStatusBar(QStatusBar(self))
+        self.export_progress_bar = QProgressBar(self)
+        self.export_progress_bar.setRange(0, 0)
+        self.export_progress_bar.setMaximumWidth(180)
+        self.export_progress_bar.hide()
+        self.statusBar().addPermanentWidget(self.export_progress_bar)
         self._build_menu()
 
         self.preview = PreviewWidget()
@@ -810,6 +839,8 @@ class ScreenStudioWindow(QMainWindow):
         self.cursor_size_slider.setValue(100)
         self.cursor_effect_combo = QComboBox()
         self.cursor_effect_combo.addItems(["None", "Ripple", "Spotlight", "Burst"])
+        self.cursor_effect_combo.currentTextChanged.connect(self._update_cursor_style)
+        self.cursor_size_slider.valueChanged.connect(self._update_cursor_style)
         self.cursor_mode_combo = QComboBox()
         self.cursor_mode_combo.addItem("Free cursor", "free")
         self.cursor_mode_combo.addItem("Still cursor · camera follows", "still")
@@ -827,8 +858,20 @@ class ScreenStudioWindow(QMainWindow):
         self.webcam_enabled.setChecked(True)
         self.webcam_enabled.toggled.connect(self._toggle_webcam_overlay)
         self.webcam_frame_combo = QComboBox()
-        self.webcam_frame_combo.addItems(["Rounded", "Circle", "Soft blur", "Square"])
+        self.webcam_frame_combo.addItem("Rectangle", "rectangle")
+        self.webcam_frame_combo.addItem("Rounded rectangle", "rounded")
+        self.webcam_frame_combo.addItem("Circle", "circle")
+        self.webcam_frame_combo.addItem("Pill", "pill")
+        self.webcam_frame_combo.addItem("Hexagon", "hexagon")
+        self.webcam_frame_combo.addItem("Custom octagon", "custom")
+        self.webcam_frame_combo.currentIndexChanged.connect(self._update_webcam_overlay)
+        self.webcam_fit_combo = QComboBox()
+        self.webcam_fit_combo.addItem("Fit / contain", "fit")
+        self.webcam_fit_combo.addItem("Center / cover", "center")
+        self.webcam_fit_combo.addItem("Stretch", "stretch")
+        self.webcam_fit_combo.currentIndexChanged.connect(self._update_webcam_overlay)
         self.webcam_mirror = QCheckBox("Mirror camera")
+        self.webcam_mirror.toggled.connect(self._update_webcam_overlay)
         self.webcam_scale = QDoubleSpinBox()
         self.webcam_scale.setRange(0.1, 0.6)
         self.webcam_scale.setSingleStep(0.01)
@@ -837,6 +880,7 @@ class ScreenStudioWindow(QMainWindow):
         camera_form = QFormLayout()
         camera_form.addRow(self.webcam_enabled)
         camera_form.addRow("Frame", self.webcam_frame_combo)
+        camera_form.addRow("Framing", self.webcam_fit_combo)
         camera_form.addRow("Size", self.webcam_scale)
         camera_form.addRow(self.webcam_mirror)
         camera_tab = QWidget()
@@ -1114,12 +1158,14 @@ class ScreenStudioWindow(QMainWindow):
                 "start_us": 0,
                 "end_us": self.project.duration_us,
                 "visible": True,
-                "frame": self.webcam_frame_combo.currentText(),
+                "frame": str(self.webcam_frame_combo.currentData() or "rounded"),
+                "fit": str(self.webcam_fit_combo.currentData() or "fit"),
                 "mirror": self.webcam_mirror.isChecked(),
             }
             self.project.overlays.append(overlay)
         elif overlay is not None:
             overlay["visible"] = bool(enabled)
+            self._update_webcam_overlay(self.webcam_scale.value())
         self.preview.update()
 
     def _update_webcam_overlay(self, value: float) -> None:
@@ -1127,7 +1173,16 @@ class ScreenStudioWindow(QMainWindow):
         if overlay is not None:
             overlay["width"] = float(value)
             overlay["height"] = float(value) * 0.75
+            overlay["frame"] = str(self.webcam_frame_combo.currentData() or overlay.get("frame", "rounded"))
+            overlay["fit"] = str(self.webcam_fit_combo.currentData() or overlay.get("fit", "fit"))
+            overlay["mirror"] = self.webcam_mirror.isChecked()
             self.preview.update()
+
+    def _update_cursor_style(self, _value: object = None) -> None:
+        cursor = self.project.style.setdefault("cursor", {})
+        cursor["effect"] = self.cursor_effect_combo.currentText().casefold()
+        cursor["size"] = self.cursor_size_slider.value() / 100.0
+        self.preview.update()
 
     def _build_menu(self) -> None:
         file_menu = self.menuBar().addMenu("File")
@@ -1184,6 +1239,36 @@ class ScreenStudioWindow(QMainWindow):
             )
         self.project_files.clear()
         self._populate_project_files()
+        overlay = next((item for item in self.project.overlays if item.get("kind") == "webcam"), None)
+        if overlay is not None:
+            self.webcam_enabled.blockSignals(True)
+            self.webcam_enabled.setChecked(bool(overlay.get("visible", True)))
+            self.webcam_enabled.blockSignals(False)
+            frame_index = self.webcam_frame_combo.findData(str(overlay.get("frame", "rounded")))
+            if frame_index >= 0:
+                self.webcam_frame_combo.blockSignals(True)
+                self.webcam_frame_combo.setCurrentIndex(frame_index)
+                self.webcam_frame_combo.blockSignals(False)
+            fit_index = self.webcam_fit_combo.findData(str(overlay.get("fit", "fit")))
+            if fit_index >= 0:
+                self.webcam_fit_combo.blockSignals(True)
+                self.webcam_fit_combo.setCurrentIndex(fit_index)
+                self.webcam_fit_combo.blockSignals(False)
+            self.webcam_mirror.blockSignals(True)
+            self.webcam_mirror.setChecked(bool(overlay.get("mirror", False)))
+            self.webcam_mirror.blockSignals(False)
+            self.webcam_scale.blockSignals(True)
+            self.webcam_scale.setValue(float(overlay.get("width", self.webcam_scale.value())))
+            self.webcam_scale.blockSignals(False)
+        cursor_style = self.project.style.get("cursor", {})
+        effect_index = self.cursor_effect_combo.findText(str(cursor_style.get("effect", "none")).title())
+        if effect_index >= 0:
+            self.cursor_effect_combo.blockSignals(True)
+            self.cursor_effect_combo.setCurrentIndex(effect_index)
+            self.cursor_effect_combo.blockSignals(False)
+        self.cursor_size_slider.blockSignals(True)
+        self.cursor_size_slider.setValue(round(float(cursor_style.get("size", 1.0)) * 100))
+        self.cursor_size_slider.blockSignals(False)
         if hasattr(self, "cursor_mode_combo"):
             index = self.cursor_mode_combo.findData(self.project.cursor_mode)
             if index >= 0:
@@ -1271,7 +1356,14 @@ class ScreenStudioWindow(QMainWindow):
         if label:
             return label
         index = media.get("capture_index")
-        return f"Capture {index}" if index is not None else "Imported files"
+        if index is not None:
+            return f"Capture {index}"
+        raw_path = str(media.get("path", ""))
+        if raw_path and not raw_path.startswith(("native://", "synthetic://")):
+            for parent in Path(raw_path).parents:
+                if parent.name.casefold().startswith("capture "):
+                    return parent.name
+        return "Imported files"
 
     def _populate_project_files(self) -> None:
         capture_groups: dict[str, QTreeWidgetItem] = {}
@@ -1893,7 +1985,12 @@ class ScreenStudioWindow(QMainWindow):
                     media["start_us"] = 0
             for track in self.project.audio_tracks:
                 if not any(str(item.get("id")) == str(track.get("id")) for item in self.project.media):
-                    self.project.media.append({"id": track.get("id"), "kind": track.get("kind", "audio"), "path": track.get("path", "")})
+                    self.project.media.append({
+                        "id": track.get("id"),
+                        "kind": track.get("kind", "audio"),
+                        "path": track.get("path", ""),
+                        **capture_meta,
+                    })
             if self.project_path is not None:
                 self.project.save_atomic(self.project_path)
             self.timeline = TimelineModel(self.project)
@@ -1996,21 +2093,72 @@ class ScreenStudioWindow(QMainWindow):
         filename, _ = QFileDialog.getSaveFileName(self, "Export media", "export.mp4", "MP4 video (*.mp4)")
         if not filename:
             return
+        if self._export_thread is not None and self._export_thread.isRunning():
+            self.statusBar().showMessage("An export is already running")
+            return
         try:
-            result = export_project(self.project, filename)
-            if result.backend in {"native-copy", "native-render"}:
-                message = f"Exported {result.output_path}"
-                if result.warnings:
-                    message += " | " + " ; ".join(result.warnings)
-                self.statusBar().showMessage(message)
-            else:
-                self.statusBar().showMessage(f"No playable source; wrote {result.render_plan_path}")
-        except Exception as exc:  # noqa: BLE001 - surface export errors in UI
-            QMessageBox.critical(self, "Export failed", str(exc))
+            export_project_snapshot = Project.from_dict(self.project.to_dict())
+        except (TypeError, ValueError) as exc:
+            QMessageBox.critical(self, "Export failed", f"Could not snapshot the project for export:\n{exc}")
+            return
+        self.export_progress_bar.show()
+        self.export_progress_bar.setFormat("Exporting…")
+        self._export_progress = QProgressDialog("Rendering with native Media Foundation…", "", 0, 0, self)
+        self._export_progress.setWindowTitle("Exporting media")
+        self._export_progress.setCancelButton(None)
+        self._export_progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self._export_progress.setMinimumDuration(0)
+        self._export_progress.show()
+        self.media_export_button.setEnabled(False)
+        self._export_thread = QThread(self)
+        self._export_worker = ExportWorker(export_project_snapshot, Path(filename))
+        self._export_worker.moveToThread(self._export_thread)
+        self._export_thread.started.connect(self._export_worker.run)
+        self._export_worker.finished.connect(self._on_export_finished)
+        self._export_worker.failed.connect(self._on_export_failed)
+        self._export_worker.finished.connect(self._export_thread.quit)
+        self._export_worker.failed.connect(self._export_thread.quit)
+        self._export_thread.finished.connect(self._export_worker.deleteLater)
+        self._export_thread.finished.connect(self._on_export_thread_finished)
+        self._export_thread.start()
+        self.statusBar().showMessage("Export started…")
+
+    @Slot(object)
+    def _on_export_finished(self, result: object) -> None:
+        output_path = getattr(result, "output_path", "")
+        backend = getattr(result, "backend", "native-render")
+        warnings = tuple(getattr(result, "warnings", ()))
+        message = f"Export completed: {output_path}"
+        if warnings:
+            message += " | " + " ; ".join(warnings)
+        self.statusBar().showMessage(message, 12_000)
+        QMessageBox.information(self, "Export completed", f"The media export is ready.\n\n{output_path}\n\nBackend: {backend}")
+
+    @Slot(str)
+    def _on_export_failed(self, error: str) -> None:
+        self.statusBar().showMessage("Export failed", 12_000)
+        QMessageBox.critical(self, "Export failed", error)
+
+    @Slot()
+    def _on_export_thread_finished(self) -> None:
+        if self._export_progress is not None:
+            self._export_progress.close()
+            self._export_progress.deleteLater()
+            self._export_progress = None
+        self.export_progress_bar.hide()
+        self.media_export_button.setEnabled(True)
+        thread = self._export_thread
+        self._export_thread = None
+        self._export_worker = None
+        if thread is not None:
+            thread.deleteLater()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         if self.capture_engine is not None:
             self._stop_capture()
+        if self._export_thread is not None and self._export_thread.isRunning():
+            self._export_thread.quit()
+            self._export_thread.wait(2000)
         if self._discovery_thread is not None and self._discovery_thread.isRunning():
             self._discovery_thread.quit()
             self._discovery_thread.wait(2000)

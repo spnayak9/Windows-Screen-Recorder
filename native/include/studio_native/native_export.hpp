@@ -32,6 +32,18 @@ struct NativeVideoOverlay {
     double y{0.66};
     double width{0.22};
     double height{0.165};
+    std::int64_t start_us{0};
+    std::int64_t end_us{0};
+    std::string fit{"fit"};
+    std::string frame{"rounded"};
+    bool mirror{false};
+};
+
+struct NativeCursorSample {
+    std::int64_t time_us{0};
+    double u{0.5};
+    double v{0.5};
+    std::string event{"move"};
 };
 
 // Decodes and re-encodes a video entirely through Windows Media Foundation.
@@ -49,6 +61,9 @@ bool export_video_with_zoom(
     const std::vector<NativeVideoOverlay>& video_overlays,
     bool still_cursor,
     bool prefer_hardware,
+    const std::vector<NativeCursorSample>& cursor_samples,
+    const std::string& cursor_effect,
+    double cursor_size,
     std::string& error);
 
 }  // namespace studio_native

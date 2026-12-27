@@ -3,8 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal, QUrl
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal, QUrl
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
 try:  # QtMultimedia is optional in headless/test environments.
@@ -115,6 +115,8 @@ class PreviewWidget(QWidget):
                     self._camera_player.pause()
         elif camera_source == self._camera_source:
             self._camera_file_available = camera_file_available
+        if source_file_available:
+            QTimer.singleShot(0, lambda: self.set_time(self.time_us))
         self.update()
 
     def set_time(self, time_us: int) -> None:
@@ -126,11 +128,11 @@ class PreviewWidget(QWidget):
         # the same clock.
         if self._video_image.isNull():
             self._display_time_us = self.time_us
-        if self._player is not None and self._video_source and not self._video_source.startswith("synthetic://"):
+        if self._player is not None and self._video_file_available and self._video_source and not self._video_source.startswith("synthetic://"):
             self._pause_video_after_frame = True
             self._player.setPosition(self.time_us // 1000)
             self._player.play()
-        if self._camera_player is not None and self._camera_source and not self._camera_source.startswith(("synthetic://", "native://")):
+        if self._camera_player is not None and self._camera_file_available and self._camera_source and not self._camera_source.startswith(("synthetic://", "native://")):
             self._pause_camera_after_frame = True
             self._camera_player.setPosition(self.time_us // 1000)
             self._camera_player.play()
@@ -184,6 +186,82 @@ class PreviewWidget(QWidget):
             width = height * 16.0 / 9.0
         return QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height)
 
+    @staticmethod
+    def _camera_shape_path(rect: QRectF, frame: str) -> QPainterPath:
+        path = QPainterPath()
+        mode = str(frame or "rounded").casefold()
+        if mode == "circle":
+            path.addEllipse(rect)
+        elif mode == "pill":
+            path.addRoundedRect(rect, rect.height() / 2, rect.height() / 2)
+        elif mode == "hexagon":
+            points = [
+                QPointF(rect.left() + rect.width() * 0.25, rect.top()),
+                QPointF(rect.left() + rect.width() * 0.75, rect.top()),
+                QPointF(rect.right(), rect.top() + rect.height() * 0.5),
+                QPointF(rect.left() + rect.width() * 0.75, rect.bottom()),
+                QPointF(rect.left() + rect.width() * 0.25, rect.bottom()),
+                QPointF(rect.left(), rect.top() + rect.height() * 0.5),
+            ]
+            path.moveTo(points[0])
+            for point in points[1:]:
+                path.lineTo(point)
+            path.closeSubpath()
+        elif mode == "custom":
+            points = [
+                QPointF(rect.left() + rect.width() * 0.2, rect.top()),
+                QPointF(rect.left() + rect.width() * 0.8, rect.top()),
+                QPointF(rect.right(), rect.top() + rect.height() * 0.2),
+                QPointF(rect.right(), rect.top() + rect.height() * 0.8),
+                QPointF(rect.left() + rect.width() * 0.8, rect.bottom()),
+                QPointF(rect.left() + rect.width() * 0.2, rect.bottom()),
+                QPointF(rect.left(), rect.top() + rect.height() * 0.8),
+                QPointF(rect.left(), rect.top() + rect.height() * 0.2),
+            ]
+            path.moveTo(points[0])
+            for point in points[1:]:
+                path.lineTo(point)
+            path.closeSubpath()
+        elif mode == "rectangle":
+            path.addRect(rect)
+        else:
+            path.addRoundedRect(rect, 12, 12)
+        return path
+
+    @staticmethod
+    def _draw_camera_image(painter: QPainter, target: QRectF, image: QImage, fit: str, mirror: bool) -> None:
+        if image.isNull():
+            return
+        source = image.mirrored(True, False) if mirror else image
+        mode = str(fit or "fit").casefold()
+        if mode == "stretch":
+            painter.drawImage(target, source)
+            return
+        aspect = source.width() / max(1, source.height())
+        target_aspect = target.width() / max(1.0, target.height())
+        if mode == "center":
+            if aspect > target_aspect:
+                scaled_height = int(target.height())
+                scaled_width = max(1, round(scaled_height * aspect))
+            else:
+                scaled_width = int(target.width())
+                scaled_height = max(1, round(scaled_width / aspect))
+        else:
+            if aspect > target_aspect:
+                scaled_width = int(target.width())
+                scaled_height = max(1, round(scaled_width / aspect))
+            else:
+                scaled_height = int(target.height())
+                scaled_width = max(1, round(scaled_height * aspect))
+        scaled = source.scaled(scaled_width, scaled_height, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        image_rect = QRectF(
+            target.center().x() - scaled.width() / 2,
+            target.center().y() - scaled.height() / 2,
+            scaled.width(),
+            scaled.height(),
+        )
+        painter.drawImage(image_rect, scaled)
+
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt API name
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -236,6 +314,9 @@ class PreviewWidget(QWidget):
         cursor = interpolate_cursor(smooth_cursor(project.cursor), display_time_us)
         if cursor:
             u, v = cursor
+            cursor_style = project.style.get("cursor", {})
+            cursor_size = min(2.0, max(0.5, float(cursor_style.get("size", 1.0))))
+            cursor_effect = str(cursor_style.get("effect", "none")).casefold()
             if project.cursor_mode.casefold() in {"still", "follow", "cursor-follow"}:
                 x = rect.center().x()
                 y = rect.center().y()
@@ -245,12 +326,12 @@ class PreviewWidget(QWidget):
                 if scale > 1.0:
                     x = content.left() + u * content.width()
                     y = content.top() + v * content.height()
-            painter.setPen(QPen(QColor("#ffffff"), 2))
+            painter.setPen(QPen(QColor("#ffffff"), max(1, round(2 * cursor_size))) )
             painter.setBrush(QColor(20, 20, 20, 220))
-            painter.drawEllipse(QPointF(x, y), 9, 9)
-            painter.setPen(QPen(QColor("#2f80ed"), 2))
+            painter.drawEllipse(QPointF(x, y), 9 * cursor_size, 9 * cursor_size)
+            painter.setPen(QPen(QColor("#2f80ed"), max(1, round(2 * cursor_size))))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(QPointF(x, y), 15, 15)
+            painter.drawEllipse(QPointF(x, y), 15 * cursor_size, 15 * cursor_size)
 
             click = next(
                 (
@@ -260,10 +341,15 @@ class PreviewWidget(QWidget):
                 ),
                 None,
             )
-            if click and display_time_us - click.time_us < 280_000:
-                radius = 16 + 28 * (1.0 - (display_time_us - click.time_us) / 280_000)
-                painter.setPen(QPen(QColor(47, 128, 237, 180), 3))
+            if click and display_time_us - click.time_us < 280_000 and cursor_effect != "none":
+                progress = (display_time_us - click.time_us) / 280_000
+                radius = (16 + 28 * (1.0 - progress)) * cursor_size
+                color = QColor("#2f80ed") if cursor_effect != "burst" else QColor("#ffb74d")
+                painter.setPen(QPen(color, max(2, round(3 * cursor_size))))
                 painter.drawEllipse(QPointF(x, y), radius, radius)
+                if cursor_effect == "burst":
+                    painter.setPen(QPen(QColor("#ffffff"), max(1, round(2 * cursor_size))))
+                    painter.drawEllipse(QPointF(x, y), radius * 0.65, radius * 0.65)
 
         # Webcam is an editor overlay, independent of the source crop. A real
         # native camera sidecar is preferred; the placeholder remains only for
@@ -277,18 +363,30 @@ class PreviewWidget(QWidget):
                 top = rect.top() + float(webcam.get("y", 0.66)) * rect.height()
                 width = max(48.0, float(webcam.get("width", 0.22)) * rect.width())
                 height = max(36.0, float(webcam.get("height", 0.22)) * rect.height())
+                frame = str(webcam.get("frame", "rounded"))
+                fit = str(webcam.get("fit", "fit"))
+                mirror = bool(webcam.get("mirror", False))
+                outer = QRectF(left, top, width, height)
+                inner = outer.adjusted(3, 3, -3, -3)
+                shape = self._camera_shape_path(outer, frame)
                 painter.setPen(QPen(QColor("#0f172a"), 3))
                 painter.setBrush(QColor("#26354a"))
-                painter.drawRoundedRect(QRectF(left, top, width, height), 12, 12)
-                image_rect = QRectF(left + 3, top + 3, width - 6, height - 6)
+                painter.drawPath(shape)
+                painter.save()
+                painter.setClipPath(self._camera_shape_path(inner, frame))
                 if not self._camera_image.isNull():
-                    painter.drawImage(image_rect, self._camera_image)
+                    self._draw_camera_image(painter, inner, self._camera_image, fit, mirror)
                 else:
+                    painter.fillRect(inner, QColor("#26354a"))
                     painter.setPen(Qt.PenStyle.NoPen)
                     painter.setBrush(QColor("#3d6d91"))
                     painter.drawEllipse(QPointF(left + width * 0.5, top + height * 0.39), width * 0.12, height * 0.17)
                     painter.setBrush(QColor("#5c9ac2"))
                     painter.drawEllipse(QRectF(left + width * 0.26, top + height * 0.48, width * 0.48, height * 0.4))
+                painter.restore()
+                painter.setPen(QPen(QColor("#0f172a"), 3))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(shape)
                 painter.setPen(QColor("#e6edf5"))
                 painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
                 painter.drawText(QRectF(left + 8, top + 8, width - 16, 16), "WEBCAM")

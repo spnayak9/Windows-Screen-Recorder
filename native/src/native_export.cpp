@@ -153,6 +153,93 @@ void crop_and_scale(
     }
 }
 
+struct CursorPoint {
+    double u{0.5};
+    double v{0.5};
+    bool valid{false};
+};
+
+CursorPoint cursor_at(std::int64_t time_us, const std::vector<NativeCursorSample>& samples, std::int64_t& click_age_us) {
+    click_age_us = std::numeric_limits<std::int64_t>::max();
+    if (samples.empty()) return {};
+    const NativeCursorSample* previous = nullptr;
+    const NativeCursorSample* next = nullptr;
+    for (const auto& sample : samples) {
+        if (sample.time_us <= time_us) {
+            previous = &sample;
+            if (sample.event == "click" || sample.event == "double-click" || sample.event == "right-click" || sample.event == "middle-click") {
+                click_age_us = std::min(click_age_us, time_us - sample.time_us);
+            }
+        } else {
+            next = &sample;
+            break;
+        }
+    }
+    if (!previous) previous = &samples.front();
+    if (!next || next->time_us <= previous->time_us) return {previous->u, previous->v, true};
+    const double amount = std::clamp(
+        static_cast<double>(time_us - previous->time_us) / static_cast<double>(next->time_us - previous->time_us), 0.0, 1.0);
+    return {
+        previous->u + (next->u - previous->u) * amount,
+        previous->v + (next->v - previous->v) * amount,
+        true,
+    };
+}
+
+void cursor_pixel(std::vector<std::uint8_t>& pixels, int width, int height, int x, int y, std::uint8_t red, std::uint8_t green, std::uint8_t blue) {
+    if (x < 0 || y < 0 || x >= width || y >= height) return;
+    auto* pixel = pixels.data() + (static_cast<std::size_t>(y) * width + x) * 4;
+    pixel[0] = blue;
+    pixel[1] = green;
+    pixel[2] = red;
+    pixel[3] = 255;
+}
+
+void cursor_ring(std::vector<std::uint8_t>& pixels, int width, int height, double center_x, double center_y, double radius, double thickness,
+    std::uint8_t red, std::uint8_t green, std::uint8_t blue) {
+    const int left = std::max(0, static_cast<int>(std::floor(center_x - radius - thickness - 1)));
+    const int right = std::min(width - 1, static_cast<int>(std::ceil(center_x + radius + thickness + 1)));
+    const int top = std::max(0, static_cast<int>(std::floor(center_y - radius - thickness - 1)));
+    const int bottom = std::min(height - 1, static_cast<int>(std::ceil(center_y + radius + thickness + 1)));
+    const double inner = std::max(0.0, radius - thickness);
+    const double outer = radius + thickness;
+    for (int y = top; y <= bottom; ++y) {
+        for (int x = left; x <= right; ++x) {
+            const double dx = static_cast<double>(x) + 0.5 - center_x;
+            const double dy = static_cast<double>(y) + 0.5 - center_y;
+            const double distance = std::sqrt(dx * dx + dy * dy);
+            if (distance >= inner && distance <= outer) cursor_pixel(pixels, width, height, x, y, red, green, blue);
+        }
+    }
+}
+
+void draw_cursor(std::vector<std::uint8_t>& pixels, int width, int height, CameraState state, bool still_cursor,
+    const std::vector<NativeCursorSample>& samples, const std::string& effect, double size, std::int64_t time_us) {
+    std::int64_t click_age = 0;
+    const CursorPoint point = cursor_at(time_us, samples, click_age);
+    if (!point.valid) return;
+    const double cursor_u = still_cursor ? 0.5 : (point.u - state.u) * state.scale + 0.5;
+    const double cursor_v = still_cursor ? 0.5 : (point.v - state.v) * state.scale + 0.5;
+    const double x = cursor_u * width;
+    const double y = cursor_v * height;
+    const double scale = std::clamp(size, 0.5, 2.0);
+    const double base = 9.0 * scale;
+    cursor_ring(pixels, width, height, x, y, base, std::max(1.0, 2.0 * scale), 255, 255, 255);
+    cursor_ring(pixels, width, height, x, y, 15.0 * scale, std::max(1.0, 2.0 * scale), 47, 128, 237);
+    if (click_age < 280'000) {
+        const double progress = static_cast<double>(click_age) / 280'000.0;
+        const double radius = (16.0 + 28.0 * (1.0 - progress)) * scale;
+        if (effect == "burst") {
+            cursor_ring(pixels, width, height, x, y, radius, 3.0 * scale, 255, 183, 77);
+            cursor_ring(pixels, width, height, x, y, radius * 0.65, 2.0 * scale, 255, 255, 255);
+        } else if (effect == "spotlight") {
+            cursor_ring(pixels, width, height, x, y, radius * 0.75, 3.0 * scale, 255, 255, 255);
+        } else if (effect != "none") {
+            cursor_ring(pixels, width, height, x, y, radius, 3.0 * scale, 47, 128, 237);
+        }
+    }
+}
+
 struct AudioOutput {
     ComPtr<IMFSourceReader> reader;
     DWORD writer_stream{0};
@@ -212,10 +299,67 @@ void composite_overlay(std::vector<std::uint8_t>& destination, int destination_w
     const int top = std::clamp(static_cast<int>(std::lround(placement.y * destination_height)), 0, destination_height - 1);
     const int width = std::max(1, std::min(destination_width - left, static_cast<int>(std::lround(placement.width * destination_width))));
     const int height = std::max(1, std::min(destination_height - top, static_cast<int>(std::lround(placement.height * destination_height))));
+    const auto frame = placement.frame;
+    const auto fit = placement.fit;
+    const double source_aspect = static_cast<double>(overlay.width) / std::max<UINT32>(1, overlay.height);
+    const double target_aspect = static_cast<double>(width) / std::max(1, height);
+    double scale = 1.0;
+    double offset_x = 0.0;
+    double offset_y = 0.0;
+    if (fit == "fit") {
+        scale = std::min(static_cast<double>(width) / overlay.width, static_cast<double>(height) / overlay.height);
+        offset_x = (width - overlay.width * scale) * 0.5;
+        offset_y = (height - overlay.height * scale) * 0.5;
+    } else if (fit == "center") {
+        scale = std::max(static_cast<double>(width) / overlay.width, static_cast<double>(height) / overlay.height);
+        offset_x = (width - overlay.width * scale) * 0.5;
+        offset_y = (height - overlay.height * scale) * 0.5;
+    }
+    (void)source_aspect;
+    (void)target_aspect;
+    auto inside_shape = [&](int x, int y) {
+        const double u = (static_cast<double>(x) + 0.5) / width;
+        const double v = (static_cast<double>(y) + 0.5) / height;
+        if (frame == "circle") {
+            const double dx = (u - 0.5) * 2.0;
+            const double dy = (v - 0.5) * 2.0;
+            return dx * dx + dy * dy <= 1.0;
+        }
+        if (frame == "pill") {
+            const double dx = std::abs(u - 0.5) - 0.5 + 0.5 * (static_cast<double>(height) / width);
+            const double dy = std::abs(v - 0.5) - 0.5 * (static_cast<double>(height) / width);
+            return dx <= 0.0 || dy <= 0.0 || dx * dx + dy * dy <= 0.25 * static_cast<double>(height * height) / (width * width);
+        }
+        if (frame == "hexagon") {
+            return std::abs(u - 0.5) * 0.866025 + std::abs(v - 0.5) * 0.5 <= 0.5;
+        }
+        if (frame == "custom") {
+            return std::abs(u - 0.5) + std::abs(v - 0.5) <= 0.72;
+        }
+        if (frame == "rounded") {
+            const double radius = 0.14;
+            const double dx = std::max(std::abs(u - 0.5) - (0.5 - radius), 0.0);
+            const double dy = std::max(std::abs(v - 0.5) - (0.5 - radius), 0.0);
+            return dx * dx + dy * dy <= radius * radius;
+        }
+        return true;
+    };
     for (int y = 0; y < height; ++y) {
-        const int source_y = std::min<int>(overlay.height - 1, static_cast<int>((static_cast<double>(y) + 0.5) * overlay.height / height));
         for (int x = 0; x < width; ++x) {
-            const int source_x = std::min<int>(overlay.width - 1, static_cast<int>((static_cast<double>(x) + 0.5) * overlay.width / width));
+            if (!inside_shape(x, y)) continue;
+            int source_x = 0;
+            int source_y = 0;
+            if (fit == "stretch") {
+                source_x = std::min<int>(overlay.width - 1, static_cast<int>((static_cast<double>(x) + 0.5) * overlay.width / width));
+                source_y = std::min<int>(overlay.height - 1, static_cast<int>((static_cast<double>(y) + 0.5) * overlay.height / height));
+            } else {
+                const double source_x_float = (x + 0.5 - offset_x) / std::max(0.0001, scale);
+                const double source_y_float = (y + 0.5 - offset_y) / std::max(0.0001, scale);
+                if (source_x_float < 0.0 || source_y_float < 0.0 || source_x_float >= overlay.width || source_y_float >= overlay.height) continue;
+                source_x = std::min<int>(overlay.width - 1, static_cast<int>(source_x_float));
+                source_y = std::min<int>(overlay.height - 1, static_cast<int>(source_y_float));
+            }
+            if (placement.mirror) source_x = static_cast<int>(overlay.width) - 1 - source_x;
             const auto* source = overlay.pixels.data() + (static_cast<std::size_t>(source_y) * overlay.width + source_x) * 4;
             auto* target = destination.data() + (static_cast<std::size_t>(top + y) * destination_width + left + x) * 4;
             std::memcpy(target, source, 4);
@@ -272,6 +416,9 @@ bool export_video_with_zoom(
     const std::vector<NativeVideoOverlay>& video_overlays,
     bool still_cursor,
     bool prefer_hardware,
+    const std::vector<NativeCursorSample>& cursor_samples,
+    const std::string& cursor_effect,
+    double cursor_size,
     std::string& error) {
     error.clear();
     const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -463,13 +610,21 @@ bool export_video_with_zoom(
             if (FAILED(source_buffer->Lock(&source_data, &source_max, &source_current))) { error = "Could not lock decoded video frame."; break; }
             const std::int64_t time_us = timestamp > 0 ? static_cast<std::int64_t>(timestamp / 10) : frame_index * 1'000'000LL / fps;
             std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * 4);
+            const CameraState render_state = camera_at(time_us, regions, keyframes);
             crop_and_scale(source_data, static_cast<int>(source_width), static_cast<int>(source_height), static_cast<int>(source_width) * 4,
-                pixels.data(), width, height, camera_at(time_us, regions, keyframes), still_cursor);
+                pixels.data(), width, height, render_state, still_cursor);
             source_buffer->Unlock();
+            draw_cursor(pixels, width, height, render_state, still_cursor, cursor_samples, cursor_effect, cursor_size, time_us);
             const LONGLONG output_time = frame_index * 10'000'000LL / fps;
             for (std::size_t overlay_index = 0; overlay_index < overlays.size(); ++overlay_index) {
                 if (!read_video_overlay_until(overlays[overlay_index], output_time, error)) break;
-                composite_overlay(pixels, width, height, overlays[overlay_index], video_overlays[overlay_index]);
+                const auto& placement = video_overlays[overlay_index];
+                const std::int64_t output_us = static_cast<std::int64_t>(output_time / 10);
+                if ((placement.start_us > 0 && output_us < placement.start_us)
+                    || (placement.end_us > 0 && output_us > placement.end_us)) {
+                    continue;
+                }
+                composite_overlay(pixels, width, height, overlays[overlay_index], placement);
             }
             if (!error.empty()) break;
             for (auto& audio : audio_outputs) {
@@ -518,7 +673,7 @@ bool export_video_with_zoom(
     const std::vector<NativeZoomRegion>&, const std::vector<NativeZoomKeyframe>&,
     const std::vector<NativeAudioTrack>&,
     const std::vector<NativeVideoOverlay>&,
-    bool, bool, std::string& error) {
+    bool, bool, const std::vector<NativeCursorSample>&, const std::string&, double, std::string& error) {
     error = "Native Media Foundation export is only available on Windows.";
     return false;
 }

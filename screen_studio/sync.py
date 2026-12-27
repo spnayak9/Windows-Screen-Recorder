@@ -30,8 +30,12 @@ def write_capture_manifest(
         item = dict(stream)
         item.setdefault("started_at_utc", started)
         item.setdefault("ended_at_utc", stopped)
+        item.setdefault("start_timestamp_utc", item["started_at_utc"])
+        item.setdefault("end_timestamp_utc", item["ended_at_utc"])
         item.setdefault("start_us", 0)
         item.setdefault("end_us", max(1, int(duration_us)))
+        item.setdefault("start_qpc_us", int(item["start_us"]))
+        item.setdefault("end_qpc_us", int(item["end_us"]))
         normalized_streams.append(item)
     payload = {
         "format": "screenstudio-capture-session",
@@ -40,6 +44,8 @@ def write_capture_manifest(
         "clock": "QPC-relative-us",
         "started_at_utc": started,
         "stopped_at_utc": stopped,
+        "start_timestamp_utc": started,
+        "end_timestamp_utc": stopped,
         "duration_us": max(1, int(duration_us)),
         "streams": normalized_streams,
     }

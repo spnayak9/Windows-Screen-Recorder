@@ -39,6 +39,20 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(result.backend, "native-copy")
             self.assertEqual(output.read_bytes(), source.read_bytes())
 
+    def test_unplaced_legacy_effects_do_not_trigger_a_render(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "capture.mp4"
+            source.write_bytes(b"native-mp4-placeholder")
+            project = demo_project()
+            project.media = [{"id": "screen-1", "kind": "screen", "path": str(source)}]
+            project.cameras = [CameraRegion(0, 1_000_000)]
+            project.overlays = [{"id": "webcam-1", "kind": "webcam", "asset_id": "camera-1"}]
+            project.audio_tracks = [{"id": "system-audio", "kind": "system", "path": str(root / "missing.wav")}]
+            result = export_project(project, root / "export.mp4")
+            self.assertEqual(result.backend, "native-copy")
+            self.assertEqual(result.output_path.read_bytes(), source.read_bytes())
+
     def test_auto_zoom_export_calls_native_renderer_with_regions(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "capture.mp4"
@@ -70,6 +84,10 @@ class ExportTests(unittest.TestCase):
             project.media = [{"id": "screen-1", "kind": "screen", "path": str(source)}]
             project.overlays = [{"id": "webcam-1", "kind": "webcam", "asset_id": "camera-1"}]
             project.cameras = [CameraRegion(0, 1_000_000)]
+            project.elements = [
+                make_element("screen-1", "video", 0, 1_000_000),
+                make_element("camera-1", "camera", 0, 1_000_000),
+            ]
             calls = []
             fake_module = type("Native", (), {})()
 
@@ -92,6 +110,7 @@ class ExportTests(unittest.TestCase):
             project = demo_project()
             project.media = [{"id": "screen-1", "kind": "screen", "path": str(source)}]
             project.cameras = [CameraRegion(0, 1_000_000)]
+            project.elements = [make_element("screen-1", "video", 0, 1_000_000)]
             fake_module = type("Native", (), {})()
 
             def fake_export(*args):

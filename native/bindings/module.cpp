@@ -72,7 +72,8 @@ PYBIND11_MODULE(capture_engine, module) {
         const py::list& region_items, const py::list& keyframe_items,
         const py::list& audio_items,
         const py::list& overlay_items,
-        bool still_cursor, bool prefer_hardware) {
+        bool still_cursor, bool prefer_hardware,
+        const py::list& cursor_items, const std::string& cursor_effect, double cursor_size) {
         std::vector<NativeZoomRegion> regions;
         for (const auto& item : region_items) {
             const auto value = item.cast<py::dict>();
@@ -109,15 +110,31 @@ PYBIND11_MODULE(capture_engine, module) {
             if (value.contains("y")) overlay.y = value["y"].cast<double>();
             if (value.contains("width")) overlay.width = value["width"].cast<double>();
             if (value.contains("height")) overlay.height = value["height"].cast<double>();
+            if (value.contains("start_us")) overlay.start_us = value["start_us"].cast<std::int64_t>();
+            if (value.contains("end_us")) overlay.end_us = value["end_us"].cast<std::int64_t>();
+            if (value.contains("fit")) overlay.fit = value["fit"].cast<std::string>();
+            if (value.contains("frame")) overlay.frame = value["frame"].cast<std::string>();
+            if (value.contains("mirror")) overlay.mirror = value["mirror"].cast<bool>();
             video_overlays.push_back(overlay);
+        }
+        std::vector<NativeCursorSample> cursor_samples;
+        for (const auto& item : cursor_items) {
+            const auto value = item.cast<py::dict>();
+            NativeCursorSample cursor;
+            if (value.contains("time_us")) cursor.time_us = value["time_us"].cast<std::int64_t>();
+            if (value.contains("u")) cursor.u = value["u"].cast<double>();
+            if (value.contains("v")) cursor.v = value["v"].cast<double>();
+            if (value.contains("event")) cursor.event = value["event"].cast<std::string>();
+            cursor_samples.push_back(cursor);
         }
         std::string error;
         py::gil_scoped_release release;
-        if (!export_video_with_zoom(input_path, output_path, width, height, fps, regions, keyframes, audio_tracks, video_overlays, still_cursor, prefer_hardware, error)) {
+        if (!export_video_with_zoom(input_path, output_path, width, height, fps, regions, keyframes, audio_tracks, video_overlays, still_cursor, prefer_hardware, cursor_samples, cursor_effect, cursor_size, error)) {
             throw std::runtime_error(error.empty() ? "Native Media Foundation export failed." : error);
         }
         return true;
     }, py::arg("input_path"), py::arg("output_path"), py::arg("width"), py::arg("height"), py::arg("fps"),
        py::arg("regions"), py::arg("keyframes"), py::arg("audio_tracks"), py::arg("video_overlays"),
-       py::arg("still_cursor") = false, py::arg("prefer_hardware") = true);
+       py::arg("still_cursor") = false, py::arg("prefer_hardware") = true,
+       py::arg("cursor_samples") = py::list(), py::arg("cursor_effect") = "none", py::arg("cursor_size") = 1.0);
 }

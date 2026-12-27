@@ -109,6 +109,7 @@ class Project:
             "padding": 48,
             "corner_radius": 16,
             "shadow": 0.25,
+            "cursor": {"effect": "none", "size": 1.0},
         }
     )
     export: dict[str, Any] = field(

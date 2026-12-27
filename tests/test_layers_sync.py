@@ -62,6 +62,22 @@ class LayersAndSyncTests(unittest.TestCase):
             self.assertEqual(project.media[0]["capture_label"], "Capture 1")
             self.assertEqual(project.elements[0]["asset_id"], "screen-1")
 
+    def test_manifest_contains_explicit_utc_and_qpc_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_capture_manifest(
+                Path(directory) / "capture.timeline.json",
+                project_id="p",
+                duration_us=2_000_000,
+                started_at_utc="2026-12-27T00:00:00+00:00",
+                stopped_at_utc="2026-12-27T00:00:02+00:00",
+                streams=[{"id": "screen", "kind": "screen", "path": "screen.mp4"}],
+            )
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["start_timestamp_utc"], payload["started_at_utc"])
+            self.assertEqual(payload["end_timestamp_utc"], payload["stopped_at_utc"])
+            self.assertEqual(payload["streams"][0]["start_qpc_us"], 0)
+            self.assertEqual(payload["streams"][0]["end_qpc_us"], 2_000_000)
+
     def test_still_cursor_camera_follows_smoothed_cursor(self):
         state = camera_state_for_cursor_mode([], [CursorSample(0, 0.8, 0.2)], 0, mode="still")
         self.assertGreater(state[0], 0.5)

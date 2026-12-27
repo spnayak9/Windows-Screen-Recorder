@@ -22,6 +22,10 @@ class CaptureLayoutTests(unittest.TestCase):
             self.assertTrue((root / "cursor movement" / "cursor_events.bin").is_file())
             self.assertTrue((root / "cursor movement" / "capture.manifest.json").is_file())
 
+    def test_audio_path_without_metadata_still_groups_under_capture(self):
+        path = Path("C:/projects/demo/captures/Capture 1/audio/microphone.wav")
+        self.assertEqual(ScreenStudioWindow._media_capture_label({"path": str(path), "kind": "microphone"}), "Capture 1")
+
 
 if __name__ == "__main__":
     unittest.main()
