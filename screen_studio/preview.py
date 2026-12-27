@@ -3,28 +3,49 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QPointF, QRectF, QTimer, Qt, Signal, QUrl
+from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QThreadPool, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
-
-try:  # QtMultimedia is optional in headless/test environments.
-    from PySide6.QtMultimedia import QMediaPlayer, QVideoSink
-except ImportError:  # pragma: no cover - depends on the installed Qt bundle
-    QMediaPlayer = None
-    QVideoSink = None
 
 from .models import Project
 from .motion import camera_state_for_cursor_mode, interpolate_cursor, smooth_cursor
 from .layers import normalize_element
+from .native_media import _module
+
+
+class _NativeFrameSignals(QObject):
+    finished = Signal(int, int, object, int, str)
+
+
+class _NativeFrameWorker(QRunnable):
+    """Decode one frame through the C++ Media Foundation Source Reader."""
+
+    def __init__(self, path: str, source_time_us: int, generation: int, signals: _NativeFrameSignals) -> None:
+        super().__init__()
+        self.path = path
+        self.source_time_us = source_time_us
+        self.generation = generation
+        self.signals = signals
+
+    def run(self) -> None:  # noqa: D401 - QRunnable API
+        try:
+            payload = _module().decode_video_frame(self.path, self.source_time_us)
+            width = int(payload["width"])
+            height = int(payload["height"])
+            raw = bytes(payload["rgba"])
+            image = QImage(raw, width, height, width * 4, QImage.Format.Format_RGBA8888).copy()
+            timestamp_us = int(payload.get("timestamp_us", self.source_time_us))
+            self.signals.finished.emit(self.generation, self.source_time_us, image, timestamp_us, "")
+        except Exception as exc:  # noqa: BLE001 - forward native errors to the UI
+            self.signals.finished.emit(self.generation, self.source_time_us, QImage(), -1, str(exc))
 
 
 class PreviewWidget(QWidget):
     """Lightweight preview canvas for the shared project/render model.
 
-    When a recorded screen file is available, Qt's native media backend supplies
-    decoded frames. The same camera and cursor math is then applied to that
-    image. Projects without media display a clear empty-state instead of a
-    synthetic desktop that could be mistaken for the recording.
+    When a recorded screen file is available, the C++ extension decodes frames
+    through Media Foundation's Source Reader. Qt is used only for painting the
+    returned RGBA frame; Qt Multimedia is intentionally not involved.
     """
 
     clicked = Signal(float, float)
@@ -41,26 +62,19 @@ class PreviewWidget(QWidget):
         self._camera_source = ""
         self._camera_file_available = False
         self._camera_image = QImage()
-        self._pause_video_after_frame = False
-        self._pause_camera_after_frame = False
-        self._requested_source_time_us = 0
-        self._seek_retry_issued = False
-        self._media_ready_seek_done = False
         self._video_error = ""
-        self._player = QMediaPlayer(self) if QMediaPlayer is not None else None
-        self._sink = QVideoSink(self) if QVideoSink is not None else None
-        self._camera_player = QMediaPlayer(self) if QMediaPlayer is not None else None
-        self._camera_sink = QVideoSink(self) if QVideoSink is not None else None
-        if self._player is not None and self._sink is not None:
-            self._player.setVideoSink(self._sink)
-            self._sink.videoFrameChanged.connect(self._on_video_frame)
-            self._player.errorOccurred.connect(self._on_video_error)
-            self._player.mediaStatusChanged.connect(self._on_video_media_status)
-            self._player.pause()
-        if self._camera_player is not None and self._camera_sink is not None:
-            self._camera_player.setVideoSink(self._camera_sink)
-            self._camera_sink.videoFrameChanged.connect(self._on_camera_frame)
-            self._camera_player.pause()
+        self._frame_pool = QThreadPool(self)
+        self._frame_pool.setMaxThreadCount(2)
+        self._video_signals = _NativeFrameSignals()
+        self._camera_signals = _NativeFrameSignals()
+        self._video_signals.finished.connect(self._on_native_video_frame)
+        self._camera_signals.finished.connect(self._on_native_camera_frame)
+        self._video_generation = 0
+        self._camera_generation = 0
+        self._video_pending = False
+        self._camera_pending = False
+        self._video_requested_key: tuple[str, int] | None = None
+        self._camera_requested_key: tuple[str, int] | None = None
         self.setMinimumSize(480, 270)
         self.setMouseTracking(True)
 
@@ -73,34 +87,15 @@ class PreviewWidget(QWidget):
         if project is not None:
             camera_media = next((item for item in project.media if item.get("kind") == "camera"), None)
             camera_source = str(camera_media.get("path", "")) if camera_media else ""
-        source_is_file = bool(source) and not source.startswith("synthetic://")
-        source_file_available = bool(source_is_file and Path(source).is_file())
-        # A capture registers its eventual output path before recording starts.
-        # Reload when that same path becomes a real file after stop; otherwise
-        # QMediaPlayer keeps the initial "Could not open file" state forever.
-        reload_video = (
-            source != self._video_source
-            or (source_file_available and not self._video_file_available)
-            or (source_file_available and bool(self._video_error))
-        )
-        if reload_video:
+        source_file_available = bool(source) and not source.startswith(("synthetic://", "native://")) and Path(source).is_file()
+        if source != self._video_source or source_file_available != self._video_file_available:
+            self._video_generation += 1
             self._video_source = source
             self._video_file_available = source_file_available
             self._video_image = QImage()
             self._video_error = ""
-            self._media_ready_seek_done = False
-            self._seek_retry_issued = False
-            if self._player is not None:
-                if source_is_file and source_file_available:
-                    self._player.stop()
-                    self._player.setSource(QUrl.fromLocalFile(str(Path(source).resolve())))
-                    self._pause_video_after_frame = True
-                    self._player.play()
-                else:
-                    self._player.setSource(QUrl())
-                    self._player.pause()
-        elif source == self._video_source:
-            self._video_file_available = source_file_available
+            self._video_pending = False
+            self._video_requested_key = None
         camera_is_file = bool(camera_source) and not camera_source.startswith(("synthetic://", "native://"))
         camera_file_available = bool(camera_is_file and Path(camera_source).is_file())
         reload_camera = (
@@ -108,54 +103,67 @@ class PreviewWidget(QWidget):
             or (camera_file_available and not self._camera_file_available)
         )
         if reload_camera:
+            self._camera_generation += 1
             self._camera_source = camera_source
             self._camera_file_available = camera_file_available
             self._camera_image = QImage()
-            if self._camera_player is not None:
-                if camera_is_file and camera_file_available:
-                    self._camera_player.stop()
-                    self._camera_player.setSource(QUrl.fromLocalFile(str(Path(camera_source).resolve())))
-                    self._pause_camera_after_frame = True
-                    self._camera_player.play()
-                else:
-                    self._camera_player.setSource(QUrl())
-                    self._camera_player.pause()
+            self._camera_pending = False
+            self._camera_requested_key = None
         elif camera_source == self._camera_source:
             self._camera_file_available = camera_file_available
-        if source_file_available:
+        if source_file_available or camera_file_available:
             QTimer.singleShot(0, lambda: self.set_time(self.time_us))
         self.update()
 
-    def _seek_video_to_requested_time(self) -> None:
-        if self._player is None or not self._video_file_available or not self._video_source:
+    def _request_native_frame(self, path: str, source_time_us: int, *, camera: bool) -> None:
+        if not path or not Path(path).is_file():
             return
-        if self._active_asset_element(self._screen_asset_id(), self._requested_time_us, "video") is None:
-            self._player.pause()
-            return
-        self._requested_source_time_us = self._source_time_for_asset(
-            self._screen_asset_id(), self._requested_time_us, "video"
-        )
-        self._pause_video_after_frame = True
-        if self._player.mediaStatus() in {
-            QMediaPlayer.MediaStatus.LoadedMedia,
-            QMediaPlayer.MediaStatus.BufferingMedia,
-            QMediaPlayer.MediaStatus.BufferedMedia,
-        }:
-            self._player.setPosition(self._requested_source_time_us // 1000)
-            self._seek_retry_issued = True
-        self._player.play()
+        source_time_us = max(0, int(source_time_us))
+        key = (str(Path(path).resolve()), source_time_us)
+        pending = self._camera_pending if camera else self._video_pending
+        if camera:
+            self._camera_requested_key = key
+            if pending:
+                return
+            self._camera_pending = True
+            generation = self._camera_generation
+            signals = self._camera_signals
+        else:
+            self._video_requested_key = key
+            if pending:
+                return
+            self._video_pending = True
+            generation = self._video_generation
+            signals = self._video_signals
+        self._frame_pool.start(_NativeFrameWorker(key[0], source_time_us, generation, signals))
 
-    def _on_video_media_status(self, status) -> None:
-        # setPosition() issued immediately after setSource() can be ignored by
-        # the backend until metadata is loaded. Retry once Qt has a usable
-        # media stream instead of freezing the first decoded frame at 0.1 s.
-        if (
-            self._player is not None
-            and status == QMediaPlayer.MediaStatus.LoadedMedia
-            and not self._media_ready_seek_done
-        ):
-            self._media_ready_seek_done = True
-            QTimer.singleShot(0, self._seek_video_to_requested_time)
+    def _on_native_video_frame(self, generation: int, source_time_us: int, image: QImage, timestamp_us: int, error: str) -> None:
+        if generation != self._video_generation:
+            return
+        self._video_pending = False
+        if error:
+            self._video_error = f"{error} ({self._video_source})"
+        elif not image.isNull():
+            self._video_error = ""
+            self._video_image = image
+            self._display_time_us = self._timeline_time_for_source(timestamp_us if timestamp_us >= 0 else source_time_us)
+        self.update()
+        requested = self._video_requested_key
+        if requested is not None and requested[1] != source_time_us and requested[0] == str(Path(self._video_source).resolve()):
+            self._video_requested_key = None
+            self._request_native_frame(requested[0], requested[1], camera=False)
+
+    def _on_native_camera_frame(self, generation: int, source_time_us: int, image: QImage, _timestamp_us: int, error: str) -> None:
+        if generation != self._camera_generation:
+            return
+        self._camera_pending = False
+        if not error and not image.isNull():
+            self._camera_image = image
+        self.update()
+        requested = self._camera_requested_key
+        if requested is not None and requested[1] != source_time_us and requested[0] == str(Path(self._camera_source).resolve()):
+            self._camera_requested_key = None
+            self._request_native_frame(requested[0], requested[1], camera=True)
 
     def _timeline_elements(self, time_us: int, *, track: str | None = None) -> list[dict]:
         if self.project is None:
@@ -206,84 +214,26 @@ class PreviewWidget(QWidget):
         return max(0, int(element["start_us"]) + round((int(source_us) - self._element_source_in(element)) / rate))
 
     def set_time(self, time_us: int) -> None:
-        previous_time_us = self.time_us
         self.time_us = max(0, int(time_us))
         self._requested_time_us = self.time_us
-        if self.time_us != previous_time_us:
-            self._seek_retry_issued = False
-        # Keep the requested timeline position for empty/unloaded media. Once
-        # native Qt decoding supplies a frame, _on_video_frame replaces it
-        # with that frame's presentation timestamp so cursor and pixels use
-        # the same clock.
         if self._video_image.isNull():
             self._display_time_us = self.time_us
         screen_element = self._active_asset_element(self._screen_asset_id(), self.time_us, "video")
-        if self._player is not None and screen_element is not None and self._video_file_available and self._video_source and not self._video_source.startswith("synthetic://"):
-            self._seek_video_to_requested_time()
+        if screen_element is not None and self._video_file_available and self._video_source:
+            self._request_native_frame(
+                self._video_source,
+                self._source_time_for_asset(self._screen_asset_id(), self.time_us, "video"),
+                camera=False,
+            )
         camera_asset_id = str(next((item.get("asset_id", "camera-1") for item in self.project.overlays if item.get("kind") == "webcam"), "camera-1")) if self.project else "camera-1"
         camera_element = self._active_asset_element(camera_asset_id, self.time_us, "camera")
-        if self._camera_player is not None and camera_element is not None and self._camera_file_available and self._camera_source and not self._camera_source.startswith(("synthetic://", "native://")):
-            self._pause_camera_after_frame = True
-            self._camera_player.setPosition(self._source_time_for_asset(camera_asset_id, self.time_us, "camera") // 1000)
-            self._camera_player.play()
-        if screen_element is None and self._player is not None:
-            self._player.pause()
-        if camera_element is None and self._camera_player is not None:
-            self._camera_player.pause()
+        if camera_element is not None and self._camera_file_available and self._camera_source:
+            self._request_native_frame(
+                self._camera_source,
+                self._source_time_for_asset(camera_asset_id, self.time_us, "camera"),
+                camera=True,
+            )
         self.update()
-
-    def _on_video_frame(self, frame) -> None:
-        try:
-            image = frame.toImage()
-        except (AttributeError, RuntimeError):
-            return
-        if not image.isNull():
-            self._video_image = image
-            frame_time = -1
-            try:
-                frame_time = int(frame.startTime())
-            except (AttributeError, RuntimeError, TypeError, ValueError):
-                pass
-            if (
-                frame_time >= 0
-                and self._requested_source_time_us > 50_000
-                and abs(frame_time - self._requested_source_time_us) > 66_000
-                and self._player is not None
-            ):
-                # The backend returned a stale/initial frame before applying
-                # the seek. Keep decoding toward the requested source time;
-                # pausing here would permanently desynchronize the cursor.
-                if not self._seek_retry_issued:
-                    self._player.setPosition(self._requested_source_time_us // 1000)
-                    self._seek_retry_issued = True
-                self._player.play()
-                return
-            if frame_time >= 0:
-                self._display_time_us = self._timeline_time_for_source(frame_time)
-            elif self._player is not None:
-                self._display_time_us = self._timeline_time_for_source(max(0, int(self._player.position()) * 1000))
-            if self._pause_video_after_frame and self._player is not None:
-                self._player.pause()
-                self._pause_video_after_frame = False
-            self.update()
-
-    def _on_video_error(self, error) -> None:
-        if self._player is not None:
-            detail = self._player.errorString() or str(error)
-            self._video_error = f"{detail} ({self._video_source})"
-            self.update()
-
-    def _on_camera_frame(self, frame) -> None:
-        try:
-            image = frame.toImage()
-        except (AttributeError, RuntimeError):
-            return
-        if not image.isNull():
-            self._camera_image = image
-            if self._pause_camera_after_frame and self._camera_player is not None:
-                self._camera_player.pause()
-                self._pause_camera_after_frame = False
-            self.update()
 
     def _content_rect(self) -> QRectF:
         margin = 16.0

@@ -9,6 +9,7 @@ set(STUDIO_NATIVE_SOURCES
   native/src/core.cpp
   native/src/native_media.cpp
   native/src/native_export.cpp
+  native/src/native_preview.cpp
   native/src/native_aux.cpp
 )
 add_library(studio_native_core STATIC ${STUDIO_NATIVE_SOURCES})

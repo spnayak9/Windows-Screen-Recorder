@@ -7,7 +7,7 @@ import shutil
 import time
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, QPoint, QRectF, QThread, QTimer, Qt, Signal, Slot, QUrl
+from PySide6.QtCore import QObject, QPoint, QRectF, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QCursor, QFont, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -47,11 +47,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-try:
-    from PySide6.QtMultimedia import QMediaPlayer, QVideoSink
-except ImportError:  # pragma: no cover - optional in headless environments
-    QMediaPlayer = None
-    QVideoSink = None
+try:  # Native WinMM playback for WAV asset inspection; no Qt Multimedia.
+    import winsound
+except ImportError:  # pragma: no cover - non-Windows development
+    winsound = None
 
 from .auto_zoom import suggest_zoom_regions
 from .capture import CaptureRequest, create_engine
@@ -62,7 +61,7 @@ from .render_plan import write_render_plan
 from .library import ProjectCard, create_project, filter_projects, scan_projects
 from .layers import ensure_elements, kind_for_path, make_element, normalize_element, track_for_kind
 from .native_media import enumerate_sources
-from .screen_capture import enumerate_monitors, enumerate_windows
+from .screen_capture import cursor_position, enumerate_monitors, enumerate_windows, window_rect
 from .timeline import TimelineModel
 from .sync import auto_sync_project, write_capture_manifest
 
@@ -399,7 +398,7 @@ class ProjectBrowserWidget(QWidget):
 
 
 class AssetPreviewWindow(QDialog):
-    """Open a project asset in its own native Qt preview window."""
+    """Open a project asset without invoking Qt Multimedia or FFmpeg."""
 
     VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
     AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg"}
@@ -408,10 +407,15 @@ class AssetPreviewWindow(QDialog):
         super().__init__(parent)
         self.path = path
         self.player = None
-        self.sink = None
         self.video_label = None
         self.play_button = None
         self.position_slider = None
+        self._preview: PreviewWidget | None = None
+        self._playing = False
+        self._asset_time_us = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._advance_video)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowTitle(f"Asset preview — {path.name}")
         self.resize(760, 480)
@@ -433,78 +437,93 @@ class AssetPreviewWindow(QDialog):
             layout.addWidget(editor, 1)
             return
 
-        if suffix in self.VIDEO_SUFFIXES and QMediaPlayer is not None and QVideoSink is not None:
-            self.video_label = QLabel("Loading video…")
-            self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.video_label.setMinimumSize(480, 270)
-            self.video_label.setStyleSheet("background:#11151b; color:#c7d0db;")
-            layout.addWidget(self.video_label, 1)
+        if suffix in self.VIDEO_SUFFIXES:
+            self._preview = PreviewWidget()
+            self._preview.setMinimumSize(480, 270)
+            media_id = f"asset:{path.resolve()}"
+            preview_project = Project(
+                duration_us=300_000_000,
+                media=[{"id": media_id, "kind": "screen", "path": str(path.resolve())}],
+                elements=[make_element(media_id, "screen", 0, 300_000_000, track="video", label=path.name)],
+            )
+            self._preview.set_project(preview_project)
+            layout.addWidget(self._preview, 1)
             controls = QHBoxLayout()
             self.play_button = QPushButton("Play")
             self.play_button.clicked.connect(self._toggle_play)
             self.position_slider = QSlider(Qt.Orientation.Horizontal)
-            self.position_slider.setRange(0, 0)
-            self.position_slider.sliderMoved.connect(lambda value: self.player.setPosition(value) if self.player else None)
+            self.position_slider.setRange(0, 300_000_000)
+            self.position_slider.sliderMoved.connect(self._seek_video)
             controls.addWidget(self.play_button)
             controls.addWidget(self.position_slider, 1)
             layout.addLayout(controls)
-            self.player = QMediaPlayer(self)
-            self.sink = QVideoSink(self)
-            self.player.setVideoSink(self.sink)
-            self.sink.videoFrameChanged.connect(self._frame_changed)
-            self.player.positionChanged.connect(self.position_slider.setValue)
-            self.player.durationChanged.connect(lambda value: self.position_slider.setRange(0, value))
-            self.player.errorOccurred.connect(lambda _error: self.video_label.setText(self.player.errorString() or "Video decoder error"))
-            self.player.setSource(QUrl.fromLocalFile(str(path)))
-            QTimer.singleShot(0, self._start_playback)
+            self._seek_video(0)
             return
 
-        if suffix in self.AUDIO_SUFFIXES and QMediaPlayer is not None:
-            self.player = QMediaPlayer(self)
-            self.player.setSource(QUrl.fromLocalFile(str(path)))
+        if suffix in self.AUDIO_SUFFIXES:
             label = QLabel("Audio ready — press Play")
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             layout.addWidget(label, 1)
             controls = QHBoxLayout()
             self.play_button = QPushButton("Play")
             self.play_button.clicked.connect(self._toggle_play)
-            self.position_slider = QSlider(Qt.Orientation.Horizontal)
-            self.position_slider.setRange(0, 0)
-            self.position_slider.sliderMoved.connect(self.player.setPosition)
-            self.player.positionChanged.connect(self.position_slider.setValue)
-            self.player.durationChanged.connect(lambda value: self.position_slider.setRange(0, value))
             controls.addWidget(self.play_button)
-            controls.addWidget(self.position_slider, 1)
             layout.addLayout(controls)
-            QTimer.singleShot(0, self._start_playback)
             return
 
         layout.addWidget(QLabel(f"Cannot preview this asset type in the native viewer:\n{path}"), 1)
 
-    def _frame_changed(self, frame) -> None:
-        if self.video_label is None:
-            return
-        image = frame.toImage()
-        if image.isNull():
-            return
-        pixmap = QPixmap.fromImage(image)
-        self.video_label.setPixmap(pixmap.scaled(self.video_label.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-
     def _toggle_play(self) -> None:
-        if self.player is None or self.play_button is None:
+        if self.play_button is None:
             return
-        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            self.player.pause()
-            self.play_button.setText("Play")
-        else:
-            self.player.play()
-            self.play_button.setText("Pause")
+        if self._preview is not None:
+            self._playing = not self._playing
+            if self._playing:
+                self._timer.start()
+            else:
+                self._timer.stop()
+            self.play_button.setText("Pause" if self._playing else "Play")
+            return
+        if winsound is not None and self.path.suffix.casefold() == ".wav" and self.path.is_file():
+            if self._playing:
+                winsound.PlaySound(None, winsound.SND_PURGE)
+                self._playing = False
+            else:
+                winsound.PlaySound(str(self.path), winsound.SND_FILENAME | winsound.SND_ASYNC)
+                self._playing = True
+            self.play_button.setText("Stop" if self._playing else "Play")
+
+    def _seek_video(self, value: int) -> None:
+        self._asset_time_us = max(0, int(value))
+        if self.position_slider is not None and self.position_slider.value() != self._asset_time_us:
+            self.position_slider.blockSignals(True)
+            self.position_slider.setValue(self._asset_time_us)
+            self.position_slider.blockSignals(False)
+        if self._preview is not None:
+            self._preview.set_time(self._asset_time_us)
+
+    def _advance_video(self) -> None:
+        if self._preview is None:
+            return
+        next_time = self._asset_time_us + 33_000
+        if next_time >= 300_000_000:
+            self._playing = False
+            self._timer.stop()
+            if self.play_button is not None:
+                self.play_button.setText("Play")
+            next_time = 0
+        self._seek_video(next_time)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        if winsound is not None and self.path.suffix.casefold() == ".wav":
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        self._timer.stop()
+        super().closeEvent(event)
 
     def _start_playback(self) -> None:
-        if self.player is not None:
-            self.player.play()
-            if self.play_button is not None:
-                self.play_button.setText("Pause")
+        # Kept as a compatibility hook for callers from older project files.
+        if self.play_button is not None:
+            self._toggle_play()
 
 
 class RecordingSettingsDialog(QDialog):
@@ -690,6 +709,7 @@ class ScreenStudioWindow(QMainWindow):
         self.capture_index = 0
         self.capture_settings: dict[str, object] = {"width": 1920, "height": 1080, "fps": 60, "container": "mp4"}
         self._capture_paused = False
+        self._cursor_capture_rect: tuple[int, int, int, int] | None = None
         self.capture_manifest_path: Path | None = None
         self.playing = False
         self._discovery_thread: QThread | None = None
@@ -1351,6 +1371,19 @@ class ScreenStudioWindow(QMainWindow):
         return "Imported files"
 
     @staticmethod
+    def _is_project_file_visible(media: dict) -> bool:
+        """Keep editor metadata out of the addable project-file library."""
+        kind = str(media.get("kind", "media")).casefold()
+        return kind not in {"cursor", "cursor-events", "telemetry", "capture-manifest"}
+
+    @classmethod
+    def _is_timeline_addable(cls, media: dict) -> bool:
+        if not cls._is_project_file_visible(media):
+            return False
+        kind = str(media.get("kind", "media")).casefold()
+        return kind != "auto-sync"
+
+    @staticmethod
     def _media_capture_label(media: dict) -> str:
         label = str(media.get("capture_label", "")).strip()
         if label:
@@ -1369,6 +1402,8 @@ class ScreenStudioWindow(QMainWindow):
         capture_groups: dict[str, QTreeWidgetItem] = {}
         categories: dict[tuple[str, str], QTreeWidgetItem] = {}
         for media in self.project.media:
+            if not self._is_project_file_visible(media):
+                continue
             group_name = self._media_capture_label(media)
             group = capture_groups.get(group_name)
             if group is None:
@@ -1513,23 +1548,35 @@ class ScreenStudioWindow(QMainWindow):
 
     def _timeline_add_at(self, track: str, start_us: int) -> None:
         menu = QMenu(self)
-        grouped: dict[str, QMenu] = {}
+        capture_menus: dict[str, QMenu] = {}
+        grouped: dict[tuple[str, str], QMenu] = {}
         for media in self.project.media:
             kind = str(media.get("kind", "")).casefold()
-            if kind == "auto-sync":
+            if not self._is_timeline_addable(media):
                 continue
+            capture_name = self._media_capture_label(media)
             category = self._media_category(media)
-            submenu = grouped.get(category)
+            capture_menu = capture_menus.get(capture_name)
+            if capture_menu is None:
+                capture_menu = menu.addMenu(capture_name)
+                capture_menus[capture_name] = capture_menu
+            key = (capture_name, category)
+            submenu = grouped.get(key)
             if submenu is None:
-                submenu = menu.addMenu(category)
-                grouped[category] = submenu
+                submenu = capture_menu.addMenu(category)
+                grouped[key] = submenu
             action = submenu.addAction(Path(str(media.get("path", media.get("id", "media")))).name)
             action.setData(str(media.get("id")))
         sync_files = [media for media in self.project.media if str(media.get("kind", "")).casefold() == "auto-sync"]
         if sync_files:
             menu.addSeparator()
-            sync_menu = menu.addMenu("Auto-sync")
+            sync_groups: dict[str, QMenu] = {}
             for media in sync_files:
+                capture_name = self._media_capture_label(media)
+                sync_menu = sync_groups.get(capture_name)
+                if sync_menu is None:
+                    sync_menu = menu.addMenu(f"{capture_name} · Auto-sync")
+                    sync_groups[capture_name] = sync_menu
                 action = sync_menu.addAction(Path(str(media.get("path", "capture.timeline.json"))).name)
                 action.setData(str(media.get("id")))
         chosen = menu.exec(QCursor.pos())
@@ -1747,11 +1794,18 @@ class ScreenStudioWindow(QMainWindow):
             if self._capture_paused:
                 return
             elapsed = (time.perf_counter_ns() - self.capture_started_ns) // 1000
-            screen = QApplication.primaryScreen()
-            geometry = screen.availableGeometry() if screen else None
-            position = QCursor.pos()
-            u = (position.x() - geometry.left()) / max(1, geometry.width()) if geometry else 0.5
-            v = (position.y() - geometry.top()) / max(1, geometry.height()) if geometry else 0.5
+            position = cursor_position()
+            if position is None:
+                cursor = QCursor.pos()
+                position = (cursor.x(), cursor.y())
+            left, top, width, height = self._cursor_capture_rect or (0, 0, self.capture_request.width, self.capture_request.height)
+            # WGC and the native manifest use the selected target's physical
+            # rectangle. Mapping against the primary screen was wrong on a
+            # second monitor, for a window capture, and with mixed DPI.
+            u = (position[0] - left) / max(1, width)
+            v = (position[1] - top) / max(1, height)
+            u = min(1.0, max(0.0, u))
+            v = min(1.0, max(0.0, v))
             self.capture_engine.record_cursor(u, v, time_us=elapsed)
             self._set_time(elapsed)
         elif self.playing:
@@ -1828,6 +1882,15 @@ class ScreenStudioWindow(QMainWindow):
         target = self.capture_target.currentData()
         monitor_index = int(target) if source_kind == "monitor" and target is not None else -1
         window_title = str(target or "") if source_kind == "window" else ""
+        self._cursor_capture_rect = None
+        if source_kind == "monitor":
+            monitor = next((item for item in enumerate_monitors() if item.index == monitor_index), None)
+            if monitor is not None:
+                self._cursor_capture_rect = (monitor.left, monitor.top, monitor.width, monitor.height)
+        elif source_kind == "window":
+            window = next((item for item in enumerate_windows() if item.title == window_title), None)
+            if window is not None:
+                self._cursor_capture_rect = window_rect(window.handle)
         output_file = screen_dir / "screen.mp4"
         width = int(self.capture_settings.get("width", 1920))
         height = int(self.capture_settings.get("height", 1080))
@@ -2002,6 +2065,7 @@ class ScreenStudioWindow(QMainWindow):
         finally:
             self.capture_engine = None
             self.capture_request = None
+            self._cursor_capture_rect = None
             self._capture_paused = False
             self.hud.hide()
             self._refresh_ui()

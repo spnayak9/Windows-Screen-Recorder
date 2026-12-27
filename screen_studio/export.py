@@ -92,7 +92,18 @@ def _native_transform(project: Project, source: Path, output: Path) -> tuple[str
     warnings: list[str] = []
     placed_asset_ids = {str(item.get("asset_id")) for item in timeline_elements}
     audio_tracks = []
-    for item in project.audio_tracks:
+    audio_candidates = list(project.audio_tracks)
+    # Auto-sync manifests and reopened projects may carry audio only in the
+    # media library. Resolve both representations, but still require an
+    # explicit audio element on the timeline before muxing it into the file.
+    seen_audio_ids = {str(item.get("id")) for item in audio_candidates}
+    audio_candidates.extend(
+        item for item in project.media
+        if str(item.get("kind", "")).casefold() in {"audio", "system", "microphone"}
+        and str(item.get("id")) not in seen_audio_ids
+    )
+    seen_audio_paths: set[str] = set()
+    for item in audio_candidates:
         if str(item.get("id")) not in placed_asset_ids:
             continue
         if not item.get("path"):
@@ -101,6 +112,9 @@ def _native_transform(project: Project, source: Path, output: Path) -> tuple[str
         if not audio_path.is_file():
             warnings.append(f"Skipped missing audio sidecar: {audio_path}")
             continue
+        if str(audio_path.resolve()) in seen_audio_paths:
+            continue
+        seen_audio_paths.add(str(audio_path.resolve()))
         audio_tracks.append({"path": str(audio_path)})
     media_by_id = {str(item.get("id")): item for item in project.media}
     camera_elements = [

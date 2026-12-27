@@ -32,6 +32,26 @@ class WindowTarget:
     class_name: str = ""
 
 
+def cursor_position() -> tuple[int, int] | None:
+    """Return the physical desktop cursor position through user32."""
+    if not hasattr(ctypes, "windll"):
+        return None
+    point = wintypes.POINT()
+    if ctypes.windll.user32.GetCursorPos(ctypes.byref(point)):
+        return int(point.x), int(point.y)
+    return None
+
+
+def window_rect(handle: int) -> tuple[int, int, int, int] | None:
+    """Return a visible window's physical desktop rectangle."""
+    if not hasattr(ctypes, "windll") or not handle:
+        return None
+    rect = wintypes.RECT()
+    if ctypes.windll.user32.GetWindowRect(wintypes.HWND(int(handle)), ctypes.byref(rect)):
+        return int(rect.left), int(rect.top), int(rect.right - rect.left), int(rect.bottom - rect.top)
+    return None
+
+
 def enumerate_monitors() -> list[MonitorTarget]:
     if native_available():
         payload = enumerate_native_sources()

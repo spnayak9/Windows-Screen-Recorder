@@ -1,6 +1,7 @@
 #include "studio_native/core.hpp"
 #include "studio_native/native_media.hpp"
 #include "studio_native/native_export.hpp"
+#include "studio_native/native_preview.hpp"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl/filesystem.h>
@@ -67,6 +68,24 @@ PYBIND11_MODULE(capture_engine, module) {
         py::call_guard<py::gil_scoped_release>());
     module.def("enumerate_encoders_json", &enumerate_native_encoders_json,
         py::call_guard<py::gil_scoped_release>());
+    module.def("decode_video_frame", [](const std::string& input_path, std::int64_t requested_time_us) {
+        NativeVideoFrame frame;
+        std::string error;
+        bool success = false;
+        {
+            py::gil_scoped_release release;
+            success = decode_video_frame(std::filesystem::u8path(input_path), requested_time_us, frame, error);
+        }
+        if (!success) {
+            throw std::runtime_error(error.empty() ? "Native preview decode failed." : error);
+        }
+        py::dict result;
+        result["width"] = frame.width;
+        result["height"] = frame.height;
+        result["timestamp_us"] = frame.timestamp_us;
+        result["rgba"] = py::bytes(reinterpret_cast<const char*>(frame.rgba.data()), frame.rgba.size());
+        return result;
+    }, py::arg("input_path"), py::arg("requested_time_us") = 0);
     module.def("export_video_with_zoom", [](const std::string& input_path,
         const std::string& output_path, int width, int height, int fps,
         const py::list& region_items, const py::list& keyframe_items,
