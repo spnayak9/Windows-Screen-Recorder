@@ -2249,6 +2249,7 @@ class ScreenStudioWindow(QMainWindow):
             "cursor_events.bin": capture_dir / "cursor movement" / "cursor_events.bin",
             "cursor_events.meta.json": capture_dir / "cursor movement" / "cursor_events.meta.json",
             "capture.manifest.json": capture_dir / "cursor movement" / "capture.manifest.json",
+            "capture.warnings.log": capture_dir / "cursor movement" / "capture.warnings.log",
         }
         for filename, destination in destinations.items():
             source = capture_dir / filename
@@ -2423,8 +2424,20 @@ class ScreenStudioWindow(QMainWindow):
             if self.project_path is not None:
                 self.project.save_atomic(self.project_path)
             self.timeline = TimelineModel(self.project)
-            self.statusBar().showMessage(f"Capture complete: {self.project.duration_us / 1_000_000:.2f}s")
+            warning_path = cursor_dir / "capture.warnings.log"
+            if warning_path.is_file():
+                warning = warning_path.read_text(encoding="utf-8", errors="replace").strip()
+                self.statusBar().showMessage(
+                    f"Capture complete with warning: {self.project.duration_us / 1_000_000:.2f}s"
+                )
+                QMessageBox.warning(self, "Capture completed with warnings", warning)
+            else:
+                self.statusBar().showMessage(f"Capture complete: {self.project.duration_us / 1_000_000:.2f}s")
         except Exception as exc:  # noqa: BLE001 - surface backend errors in UI
+            # Keep any files that were finalized before a hard native failure
+            # discoverable. This is especially useful when the screen writer
+            # completed but a required device failed during shutdown.
+            self._organize_capture_files(request.output_dir)
             QMessageBox.critical(self, "Capture finalization failed", str(exc))
         finally:
             self.capture_engine = None

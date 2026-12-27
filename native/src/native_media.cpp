@@ -790,7 +790,14 @@ bool NativeCaptureSession::stop(std::string& error, std::int64_t requested_durat
     impl_->queue_cv.notify_all();
     if (impl_->writer_thread.joinable()) impl_->writer_thread.join();
     std::string auxiliary_error;
-    if (impl_->auxiliary && !impl_->auxiliary->stop(auxiliary_error) && error.empty()) error = auxiliary_error;
+    // Screen capture is the primary stream. Camera and WASAPI workers are
+    // optional sidecars, so a device disappearing during shutdown must not
+    // discard an otherwise valid screen recording. Preserve the detail for
+    // the UI instead of turning it into a generic finalization failure.
+    if (impl_->auxiliary && !impl_->auxiliary->stop(auxiliary_error) && !auxiliary_error.empty()) {
+        std::ofstream warning(impl_->request.output_dir / "capture.warnings.log", std::ios::binary | std::ios::trunc);
+        if (warning) warning << "Optional capture stream warning: " << auxiliary_error << "\n";
+    }
     impl_->auxiliary.reset();
     impl_->capture_session = nullptr;
     impl_->frame_pool = nullptr;

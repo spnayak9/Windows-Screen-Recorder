@@ -167,7 +167,8 @@ class NativeCaptureAdapter:
 
     def stop(self, request: CaptureRequest, duration_us: int | None = None) -> Project:
         if not self._engine.stop(max(0, int(duration_us or 0))):
-            raise RuntimeError("native capture engine failed to finalize")
+            detail = self._engine.last_error() if hasattr(self._engine, "last_error") else ""
+            raise RuntimeError(detail or "native capture engine failed to finalize")
         telemetry = request.output_dir / "cursor.telemetry.json"
         raw = json.loads(telemetry.read_text(encoding="utf-8")) if telemetry.exists() else {"samples": []}
         samples = [CursorSample(**item).normalized() for item in raw.get("samples", [])]
