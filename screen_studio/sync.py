@@ -123,7 +123,35 @@ def auto_sync_project(project: Any, manifest_path: str | Path) -> int:
             project.media.append(media)
             media_by_id[asset_id] = project.media[-1]
         elements.append(make_element(asset_id, kind, start, end, track=track_for_kind(kind), label=path.name))
+        existing_assets.add(asset_id)
         added += 1
         project.duration_us = max(project.duration_us, end)
+
+    # Auto-sync is an explicit editor action.  Make the generated camera
+    # regions real timeline elements as part of that action so the preview and
+    # native export consume the same source of truth.  Capture finalization
+    # keeps these regions in project metadata only until the user asks for
+    # Auto-sync or presses Auto-zoom.
+    for index, region in enumerate(getattr(project, "cameras", [])):
+        asset_id = f"zoom-{index + 1}"
+        if asset_id in existing_assets:
+            continue
+        start = max(0, int(region.start_us) - origin)
+        end = max(start + 1, int(region.end_us) - origin)
+        elements.append(
+            make_element(
+                asset_id,
+                "autozoom",
+                start,
+                end,
+                track="zoom",
+                label=f"Auto-zoom {index + 1}",
+                region_index=index,
+                scale=float(region.scale),
+            )
+        )
+        existing_assets.add(asset_id)
+        project.duration_us = max(project.duration_us, end)
+        added += 1
     project.elements = elements
     return added

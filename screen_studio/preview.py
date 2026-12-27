@@ -15,6 +15,7 @@ except ImportError:  # pragma: no cover - depends on the installed Qt bundle
 
 from .models import Project
 from .motion import camera_state_for_cursor_mode, interpolate_cursor, smooth_cursor
+from .layers import normalize_element
 
 
 class PreviewWidget(QWidget):
@@ -42,6 +43,9 @@ class PreviewWidget(QWidget):
         self._camera_image = QImage()
         self._pause_video_after_frame = False
         self._pause_camera_after_frame = False
+        self._requested_source_time_us = 0
+        self._seek_retry_issued = False
+        self._media_ready_seek_done = False
         self._video_error = ""
         self._player = QMediaPlayer(self) if QMediaPlayer is not None else None
         self._sink = QVideoSink(self) if QVideoSink is not None else None
@@ -51,6 +55,7 @@ class PreviewWidget(QWidget):
             self._player.setVideoSink(self._sink)
             self._sink.videoFrameChanged.connect(self._on_video_frame)
             self._player.errorOccurred.connect(self._on_video_error)
+            self._player.mediaStatusChanged.connect(self._on_video_media_status)
             self._player.pause()
         if self._camera_player is not None and self._camera_sink is not None:
             self._camera_player.setVideoSink(self._camera_sink)
@@ -83,6 +88,8 @@ class PreviewWidget(QWidget):
             self._video_file_available = source_file_available
             self._video_image = QImage()
             self._video_error = ""
+            self._media_ready_seek_done = False
+            self._seek_retry_issued = False
             if self._player is not None:
                 if source_is_file and source_file_available:
                     self._player.stop()
@@ -119,23 +126,110 @@ class PreviewWidget(QWidget):
             QTimer.singleShot(0, lambda: self.set_time(self.time_us))
         self.update()
 
+    def _seek_video_to_requested_time(self) -> None:
+        if self._player is None or not self._video_file_available or not self._video_source:
+            return
+        if self._active_asset_element(self._screen_asset_id(), self._requested_time_us, "video") is None:
+            self._player.pause()
+            return
+        self._requested_source_time_us = self._source_time_for_asset(
+            self._screen_asset_id(), self._requested_time_us, "video"
+        )
+        self._pause_video_after_frame = True
+        if self._player.mediaStatus() in {
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferingMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        }:
+            self._player.setPosition(self._requested_source_time_us // 1000)
+            self._seek_retry_issued = True
+        self._player.play()
+
+    def _on_video_media_status(self, status) -> None:
+        # setPosition() issued immediately after setSource() can be ignored by
+        # the backend until metadata is loaded. Retry once Qt has a usable
+        # media stream instead of freezing the first decoded frame at 0.1 s.
+        if (
+            self._player is not None
+            and status == QMediaPlayer.MediaStatus.LoadedMedia
+            and not self._media_ready_seek_done
+        ):
+            self._media_ready_seek_done = True
+            QTimer.singleShot(0, self._seek_video_to_requested_time)
+
+    def _timeline_elements(self, time_us: int, *, track: str | None = None) -> list[dict]:
+        if self.project is None:
+            return []
+        result = []
+        for raw in self.project.elements:
+            item = normalize_element(raw)
+            if track is not None and str(item.get("track", "")).casefold() != track.casefold():
+                continue
+            if int(item.get("start_us", 0)) <= time_us < int(item.get("end_us", 0)):
+                result.append(item)
+        return sorted(result, key=lambda item: int(item.get("z_index", 0)))
+
+    @staticmethod
+    def _element_source_in(element: dict) -> int:
+        properties = element.get("properties") or {}
+        return max(0, int(element.get("source_in_us", properties.get("source_in_us", 0)) or 0))
+
+    @staticmethod
+    def _element_rate(element: dict) -> float:
+        properties = element.get("properties") or {}
+        return max(0.05, float(element.get("rate", properties.get("rate", 1.0)) or 1.0))
+
+    def _screen_asset_id(self) -> str:
+        if self.project is None:
+            return "screen-1"
+        return str(next((item.get("id") for item in self.project.media if item.get("kind") == "screen"), "screen-1"))
+
+    def _active_asset_element(self, asset_id: str, time_us: int, track: str | None = None) -> dict | None:
+        candidates = [
+            item for item in self._timeline_elements(time_us, track=track)
+            if str(item.get("asset_id")) == str(asset_id)
+        ]
+        return candidates[-1] if candidates else None
+
+    def _source_time_for_asset(self, asset_id: str, time_us: int, track: str | None = None) -> int:
+        element = self._active_asset_element(asset_id, time_us, track)
+        if element is None:
+            return max(0, int(time_us))
+        source = self._element_source_in(element)
+        return max(0, source + round((time_us - int(element["start_us"])) * self._element_rate(element)))
+
+    def _timeline_time_for_source(self, source_us: int) -> int:
+        element = self._active_asset_element(self._screen_asset_id(), self._requested_time_us, "video")
+        if element is None:
+            return self._requested_time_us
+        rate = self._element_rate(element)
+        return max(0, int(element["start_us"]) + round((int(source_us) - self._element_source_in(element)) / rate))
+
     def set_time(self, time_us: int) -> None:
+        previous_time_us = self.time_us
         self.time_us = max(0, int(time_us))
         self._requested_time_us = self.time_us
+        if self.time_us != previous_time_us:
+            self._seek_retry_issued = False
         # Keep the requested timeline position for empty/unloaded media. Once
         # native Qt decoding supplies a frame, _on_video_frame replaces it
         # with that frame's presentation timestamp so cursor and pixels use
         # the same clock.
         if self._video_image.isNull():
             self._display_time_us = self.time_us
-        if self._player is not None and self._video_file_available and self._video_source and not self._video_source.startswith("synthetic://"):
-            self._pause_video_after_frame = True
-            self._player.setPosition(self.time_us // 1000)
-            self._player.play()
-        if self._camera_player is not None and self._camera_file_available and self._camera_source and not self._camera_source.startswith(("synthetic://", "native://")):
+        screen_element = self._active_asset_element(self._screen_asset_id(), self.time_us, "video")
+        if self._player is not None and screen_element is not None and self._video_file_available and self._video_source and not self._video_source.startswith("synthetic://"):
+            self._seek_video_to_requested_time()
+        camera_asset_id = str(next((item.get("asset_id", "camera-1") for item in self.project.overlays if item.get("kind") == "webcam"), "camera-1")) if self.project else "camera-1"
+        camera_element = self._active_asset_element(camera_asset_id, self.time_us, "camera")
+        if self._camera_player is not None and camera_element is not None and self._camera_file_available and self._camera_source and not self._camera_source.startswith(("synthetic://", "native://")):
             self._pause_camera_after_frame = True
-            self._camera_player.setPosition(self.time_us // 1000)
+            self._camera_player.setPosition(self._source_time_for_asset(camera_asset_id, self.time_us, "camera") // 1000)
             self._camera_player.play()
+        if screen_element is None and self._player is not None:
+            self._player.pause()
+        if camera_element is None and self._camera_player is not None:
+            self._camera_player.pause()
         self.update()
 
     def _on_video_frame(self, frame) -> None:
@@ -150,10 +244,24 @@ class PreviewWidget(QWidget):
                 frame_time = int(frame.startTime())
             except (AttributeError, RuntimeError, TypeError, ValueError):
                 pass
+            if (
+                frame_time >= 0
+                and self._requested_source_time_us > 50_000
+                and abs(frame_time - self._requested_source_time_us) > 66_000
+                and self._player is not None
+            ):
+                # The backend returned a stale/initial frame before applying
+                # the seek. Keep decoding toward the requested source time;
+                # pausing here would permanently desynchronize the cursor.
+                if not self._seek_retry_issued:
+                    self._player.setPosition(self._requested_source_time_us // 1000)
+                    self._seek_retry_issued = True
+                self._player.play()
+                return
             if frame_time >= 0:
-                self._display_time_us = frame_time
+                self._display_time_us = self._timeline_time_for_source(frame_time)
             elif self._player is not None:
-                self._display_time_us = max(0, int(self._player.position()) * 1000)
+                self._display_time_us = self._timeline_time_for_source(max(0, int(self._player.position()) * 1000))
             if self._pause_video_after_frame and self._player is not None:
                 self._player.pause()
                 self._pause_video_after_frame = False
@@ -278,11 +386,19 @@ class PreviewWidget(QWidget):
             return
 
         display_time_us = self._display_time_us if not self._video_image.isNull() else self.time_us
+        screen_element = self._active_asset_element(self._screen_asset_id(), display_time_us, "video")
+        screen_active = screen_element is not None
+        source_time_us = self._source_time_for_asset(self._screen_asset_id(), display_time_us, "video")
+        zoom_elements = [
+            item for item in self._timeline_elements(display_time_us, track="zoom")
+            if str(item.get("kind", "")).casefold() in {"autozoom", "zoom"}
+        ]
+        zoom_active = bool(zoom_elements)
         focus_u, focus_v, scale = camera_state_for_cursor_mode(
-            project.cameras,
+            project.cameras if zoom_active else [],
             project.cursor,
-            display_time_us,
-            project.zoom_keyframes,
+            source_time_us,
+            project.zoom_keyframes if zoom_active else [],
             project.cursor_mode,
         )
 
@@ -296,22 +412,24 @@ class PreviewWidget(QWidget):
                 rect.width() * scale,
                 rect.height() * scale,
             )
-        if not self._video_image.isNull():
+        if screen_active and not self._video_image.isNull():
             painter.drawImage(content, self._video_image)
         else:
             painter.fillRect(content, QColor("#20242b"))
             painter.setPen(QColor("#b8c1cc"))
-            label = "Waiting for the recorded screen frame"
+            label = "Add a screen recording to the timeline"
+            if screen_active:
+                label = "Waiting for the recorded screen frame"
             if not self._video_source or self._video_source.startswith("synthetic://"):
                 label = "Add or record a screen video to preview it"
-            elif not self._video_file_available:
+            elif screen_active and not self._video_file_available:
                 label = "Waiting for the recorded screen file"
-            elif self._video_error:
+            elif screen_active and self._video_error:
                 label = f"Preview decoder error: {self._video_error}"
             painter.drawText(content, Qt.AlignmentFlag.AlignCenter, label)
         painter.restore()
 
-        cursor = interpolate_cursor(smooth_cursor(project.cursor), display_time_us)
+        cursor = interpolate_cursor(smooth_cursor(project.cursor), source_time_us) if screen_active else None
         if cursor:
             u, v = cursor
             cursor_style = project.style.get("cursor", {})
@@ -355,7 +473,9 @@ class PreviewWidget(QWidget):
         # native camera sidecar is preferred; the placeholder remains only for
         # projects that request a camera before a successful capture exists.
         webcam = next((item for item in project.overlays if item.get("kind") == "webcam"), None)
-        if webcam:
+        camera_asset_id = str(webcam.get("asset_id", "camera-1")) if webcam else "camera-1"
+        camera_element = self._active_asset_element(camera_asset_id, display_time_us, "camera")
+        if webcam and camera_element is not None:
             start = int(webcam.get("start_us", 0))
             end = int(webcam.get("end_us", project.duration_us))
             if start <= display_time_us <= end and bool(webcam.get("visible", True)):

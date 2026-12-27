@@ -1548,6 +1548,8 @@ class ScreenStudioWindow(QMainWindow):
             return
         try:
             count = auto_sync_project(self.project, path)
+            if self.project_path is not None:
+                self.project.save_atomic(self.project_path)
             self._refresh_ui()
             self.statusBar().showMessage(f"Auto-sync added {count} available capture stream(s)")
         except (OSError, ValueError, TypeError) as exc:
@@ -2006,8 +2008,9 @@ class ScreenStudioWindow(QMainWindow):
 
     def _auto_zoom(self) -> None:
         self.project.cameras = suggest_zoom_regions(self.project.cursor, self.project.duration_us)
-        # Auto-zoom is a render model. It is deliberately not a timeline item
-        # until the user adds an Auto-zoom asset explicitly.
+        # Pressing Auto-zoom is an explicit timeline action.  Capture stop
+        # still leaves the library untouched, but this command creates one
+        # editable timeline element per generated region.
         self.project.elements = [item for item in self.project.elements if item.get("kind") != "autozoom"]
         for index, region in enumerate(self.project.cameras, 1):
             self.project.media = [item for item in self.project.media if item.get("id") != f"zoom-{index}"]
@@ -2021,8 +2024,22 @@ class ScreenStudioWindow(QMainWindow):
                 "region_index": index - 1,
                 "scale": region.scale,
             })
+            self.project.elements.append(
+                make_element(
+                    f"zoom-{index}",
+                    "autozoom",
+                    region.start_us,
+                    region.end_us,
+                    track="zoom",
+                    label=f"Auto-zoom {index}",
+                    region_index=index - 1,
+                    scale=region.scale,
+                )
+            )
+        if self.project_path is not None:
+            self.project.save_atomic(self.project_path)
         self._refresh_ui()
-        self.statusBar().showMessage(f"Generated {len(self.project.cameras)} camera regions")
+        self.statusBar().showMessage(f"Added {len(self.project.cameras)} auto-zoom element(s) to the timeline")
 
     def _transcribe_locally(self) -> None:
         if not self.project.audio_tracks:
@@ -2075,6 +2092,13 @@ class ScreenStudioWindow(QMainWindow):
             self.statusBar().showMessage(str(exc))
 
     def _toggle_play(self) -> None:
+        if not self.project.elements:
+            self.playing = False
+            self.timer.stop()
+            self.statusBar().showMessage("Timeline is empty; add a screen recording before playing")
+            self.play_button.setText("Play")
+            self.preview.set_time(self.time_slider.value())
+            return
         self.playing = not self.playing
         self.play_button.setText("Pause" if self.playing else "Play")
         if self.playing:
