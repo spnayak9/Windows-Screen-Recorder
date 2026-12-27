@@ -242,10 +242,10 @@ void draw_cursor(std::vector<std::uint8_t>& pixels, int width, int height, Camer
 
 struct AudioOutput {
     ComPtr<IMFSourceReader> reader;
-    DWORD writer_stream{0};
     bool end_of_stream{false};
     ComPtr<IMFSample> pending;
     LONGLONG pending_time{0};
+    std::size_t pending_offset{0};
 };
 
 struct VideoOverlay {
@@ -295,11 +295,17 @@ bool read_video_overlay_until(VideoOverlay& overlay, LONGLONG limit, std::string
 void composite_overlay(std::vector<std::uint8_t>& destination, int destination_width, int destination_height, const VideoOverlay& overlay,
     const NativeVideoOverlay& placement) {
     if (overlay.pixels.empty()) return;
-    const int left = std::clamp(static_cast<int>(std::lround(placement.x * destination_width)), 0, destination_width - 1);
-    const int top = std::clamp(static_cast<int>(std::lround(placement.y * destination_height)), 0, destination_height - 1);
-    const int width = std::max(1, std::min(destination_width - left, static_cast<int>(std::lround(placement.width * destination_width))));
-    const int height = std::max(1, std::min(destination_height - top, static_cast<int>(std::lround(placement.height * destination_height))));
+    int left = std::clamp(static_cast<int>(std::lround(placement.x * destination_width)), 0, destination_width - 1);
+    int top = std::clamp(static_cast<int>(std::lround(placement.y * destination_height)), 0, destination_height - 1);
+    int width = std::max(1, std::min(destination_width - left, static_cast<int>(std::lround(placement.width * destination_width))));
+    int height = std::max(1, std::min(destination_height - top, static_cast<int>(std::lround(placement.height * destination_height))));
     const auto frame = placement.frame;
+    if (frame == "circle") {
+        const int side = std::min(width, height);
+        left += (width - side) / 2;
+        top += (height - side) / 2;
+        width = height = side;
+    }
     const auto fit = placement.fit;
     const double source_aspect = static_cast<double>(overlay.width) / std::max<UINT32>(1, overlay.height);
     const double target_aspect = static_cast<double>(width) / std::max(1, height);
@@ -367,33 +373,147 @@ void composite_overlay(std::vector<std::uint8_t>& destination, int destination_w
     }
 }
 
-bool write_audio_until(AudioOutput& audio, IMFSinkWriter* writer, LONGLONG limit, bool drain, std::string& error) {
-    for (;;) {
-        if (audio.pending) {
-            if (!drain && audio.pending_time > limit) return true;
-            const HRESULT write_hr = writer->WriteSample(audio.writer_stream, audio.pending.Get());
-            if (FAILED(write_hr)) {
-                error = "Native AAC audio write failed: " + hresult_text(write_hr);
-                return false;
-            }
-            audio.pending.Reset();
-            continue;
-        }
-        if (audio.end_of_stream) return true;
-        DWORD flags = 0; LONGLONG timestamp = 0;
-        ComPtr<IMFSample> sample;
-        const HRESULT read_hr = audio.reader->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, &timestamp, &sample);
-        if (FAILED(read_hr)) {
-            error = "Native audio decode failed: " + hresult_text(read_hr);
-            return false;
-        }
-        if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
-            audio.end_of_stream = true;
-            continue;
-        }
-        if (!sample) continue;
+bool read_audio_pending(AudioOutput& audio, std::string& error) {
+    if (audio.pending || audio.end_of_stream) return true;
+    DWORD flags = 0;
+    LONGLONG timestamp = 0;
+    ComPtr<IMFSample> sample;
+    const HRESULT read_hr = audio.reader->ReadSample(
+        MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr, &flags, &timestamp, &sample);
+    if (FAILED(read_hr)) {
+        error = "Native audio decode failed: " + hresult_text(read_hr);
+        return false;
+    }
+    if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
+        audio.end_of_stream = true;
+        return true;
+    }
+    if (sample) {
         audio.pending = std::move(sample);
         audio.pending_time = std::max<LONGLONG>(0, timestamp);
+        audio.pending_offset = 0;
+    }
+    return true;
+}
+
+// Mix all selected WAV sidecars into one AAC stream.  Keeping one output
+// stream is important: many Windows players select only the first audio track
+// in an MP4, which made the microphone appear to be missing even though the
+// separate AAC track was present.
+bool write_mixed_audio_until(std::vector<AudioOutput>& audio_outputs, IMFSinkWriter* writer, DWORD writer_stream,
+    UINT32 channels, UINT32 sample_rate, LONGLONG limit, bool drain, std::string& error) {
+    const std::size_t block_alignment = static_cast<std::size_t>(channels) * 2;
+    for (;;) {
+        LONGLONG next_time = std::numeric_limits<LONGLONG>::max();
+        bool any_audio = false;
+        for (auto& audio : audio_outputs) {
+            if (!read_audio_pending(audio, error)) return false;
+            if (audio.pending) {
+                any_audio = true;
+                next_time = std::min(next_time, audio.pending_time);
+            }
+        }
+        if (!any_audio) return true;
+        if (!drain && next_time > limit) return true;
+
+        // Read one common PCM block at the earliest timestamp.  Capture
+        // sidecars use the same 48 kHz block cadence; the offset bookkeeping
+        // also handles a decoder returning a larger block than its peer.
+        std::vector<std::vector<std::uint8_t>> blocks(audio_outputs.size());
+        std::size_t frame_count = 0;
+        for (std::size_t index = 0; index < audio_outputs.size(); ++index) {
+            auto& audio = audio_outputs[index];
+            if (!audio.pending || audio.pending_time != next_time) continue;
+            ComPtr<IMFMediaBuffer> buffer;
+            if (FAILED(audio.pending->ConvertToContiguousBuffer(&buffer))) {
+                error = "Could not access decoded audio block.";
+                return false;
+            }
+            BYTE* data = nullptr;
+            DWORD max_length = 0;
+            DWORD current_length = 0;
+            if (FAILED(buffer->Lock(&data, &max_length, &current_length))) {
+                error = "Could not lock decoded audio block.";
+                return false;
+            }
+            const std::size_t available = current_length > audio.pending_offset
+                ? static_cast<std::size_t>(current_length) - audio.pending_offset : 0;
+            const std::size_t aligned = available - (available % block_alignment);
+            blocks[index].assign(data + audio.pending_offset, data + audio.pending_offset + aligned);
+            buffer->Unlock();
+            frame_count = std::max(frame_count, blocks[index].size() / block_alignment);
+        }
+        if (frame_count == 0) {
+            for (auto& audio : audio_outputs) {
+                if (audio.pending && audio.pending_time == next_time) {
+                    audio.pending.Reset();
+                    audio.pending_offset = 0;
+                }
+            }
+            continue;
+        }
+
+        std::vector<std::uint8_t> mixed(frame_count * block_alignment, 0);
+        for (std::size_t frame = 0; frame < frame_count; ++frame) {
+            for (UINT32 channel = 0; channel < channels; ++channel) {
+                int mixed_sample = 0;
+                for (const auto& block : blocks) {
+                    const std::size_t sample_offset = (frame * channels + channel) * sizeof(std::int16_t);
+                    if (sample_offset + sizeof(std::int16_t) > block.size()) continue;
+                    std::int16_t value = 0;
+                    std::memcpy(&value, block.data() + sample_offset, sizeof(value));
+                    mixed_sample += static_cast<int>(value);
+                }
+                mixed_sample = std::clamp(mixed_sample, -32768, 32767);
+                const std::size_t output_offset = (frame * channels + channel) * sizeof(std::int16_t);
+                const auto value = static_cast<std::int16_t>(mixed_sample);
+                std::memcpy(mixed.data() + output_offset, &value, sizeof(value));
+            }
+        }
+
+        ComPtr<IMFMediaBuffer> output_buffer;
+        if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(mixed.size()), &output_buffer))) {
+            error = "Could not allocate mixed audio block.";
+            return false;
+        }
+        BYTE* output_data = nullptr;
+        DWORD output_max = 0;
+        DWORD output_current = 0;
+        if (FAILED(output_buffer->Lock(&output_data, &output_max, &output_current))) {
+            error = "Could not lock mixed audio block.";
+            return false;
+        }
+        std::memcpy(output_data, mixed.data(), mixed.size());
+        output_buffer->Unlock();
+        output_buffer->SetCurrentLength(static_cast<DWORD>(mixed.size()));
+        ComPtr<IMFSample> output_sample;
+        if (FAILED(MFCreateSample(&output_sample))) {
+            error = "Could not create mixed audio sample.";
+            return false;
+        }
+        output_sample->AddBuffer(output_buffer.Get());
+        output_sample->SetSampleTime(next_time);
+        output_sample->SetSampleDuration(static_cast<LONGLONG>(frame_count) * 10'000'000LL / sample_rate);
+        const HRESULT write_hr = writer->WriteSample(writer_stream, output_sample.Get());
+        if (FAILED(write_hr)) {
+            error = "Native mixed AAC audio write failed: " + hresult_text(write_hr);
+            return false;
+        }
+
+        const LONGLONG consumed = static_cast<LONGLONG>(frame_count) * 10'000'000LL / sample_rate;
+        for (std::size_t index = 0; index < audio_outputs.size(); ++index) {
+            auto& audio = audio_outputs[index];
+            if (!audio.pending || audio.pending_time != next_time) continue;
+            const std::size_t consumed_bytes = std::min(blocks[index].size(), mixed.size());
+            const std::size_t total_length = blocks[index].size() + audio.pending_offset;
+            if (audio.pending_offset + consumed_bytes >= total_length) {
+                audio.pending.Reset();
+                audio.pending_offset = 0;
+            } else {
+                audio.pending_offset += consumed_bytes;
+                audio.pending_time += consumed;
+            }
+        }
     }
 }
 
@@ -503,6 +623,9 @@ bool export_video_with_zoom(
         if (FAILED(hr)) { error = "Native RGB32 output negotiation failed: " + hresult_text(hr); break; }
 
         std::vector<AudioOutput> audio_outputs;
+        constexpr UINT32 mixed_audio_channels = 2;
+        constexpr UINT32 mixed_audio_sample_rate = 48'000;
+        DWORD audio_stream_index = 0;
         for (const auto& track : audio_tracks) {
             if (!std::filesystem::is_regular_file(track.input_path)) {
                 error = "Audio sidecar does not exist: " + track.input_path.string();
@@ -515,34 +638,32 @@ bool export_video_with_zoom(
             if (FAILED(hr)) { error = "Could not open audio sidecar: " + hresult_text(hr); break; }
             audio.reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
             audio.reader->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
-            ComPtr<IMFMediaType> audio_input;
-            hr = audio.reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, &audio_input);
-            if (FAILED(hr)) { error = "Audio sidecar has no readable format: " + hresult_text(hr); break; }
-            UINT32 channels = 2, sample_rate = 48000, bits = 16;
-            audio_input->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &channels);
-            audio_input->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sample_rate);
-            audio_input->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
             ComPtr<IMFMediaType> pcm_input;
             if (SUCCEEDED(MFCreateMediaType(&pcm_input))) {
                 pcm_input->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
                 pcm_input->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-                pcm_input->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels);
-                pcm_input->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate);
+                pcm_input->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, mixed_audio_channels);
+                pcm_input->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, mixed_audio_sample_rate);
                 pcm_input->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
                 pcm_input->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, 16);
-                pcm_input->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * 2);
-                pcm_input->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sample_rate * channels * 2);
-                if (SUCCEEDED(audio.reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, pcm_input.Get()))) {
-                    audio.reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, &audio_input);
-                    bits = 16;
-                }
+                pcm_input->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, mixed_audio_channels * 2);
+                pcm_input->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, mixed_audio_sample_rate * mixed_audio_channels * 2);
+            } else {
+                error = "PCM input type allocation failed.";
+                break;
             }
+            hr = audio.reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, pcm_input.Get());
+            if (FAILED(hr)) { error = "Native audio PCM conversion failed: " + hresult_text(hr); break; }
+            audio_outputs.push_back(std::move(audio));
+        }
+        if (!error.empty()) break;
+        if (!audio_outputs.empty()) {
             ComPtr<IMFMediaType> audio_output;
             if (FAILED(MFCreateMediaType(&audio_output))) { error = "AAC output type allocation failed."; break; }
             audio_output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
             audio_output->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-            audio_output->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels);
-            audio_output->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate);
+            audio_output->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, mixed_audio_channels);
+            audio_output->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, mixed_audio_sample_rate);
             audio_output->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
             audio_output->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
             audio_output->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24'000);
@@ -550,13 +671,25 @@ bool export_video_with_zoom(
             audio_output->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
             audio_output->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
             audio_output->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
-            hr = writer->AddStream(audio_output.Get(), &audio.writer_stream);
+            hr = writer->AddStream(audio_output.Get(), &audio_stream_index);
             if (FAILED(hr)) { error = "Native AAC stream creation failed: " + hresult_text(hr); break; }
-            hr = writer->SetInputMediaType(audio.writer_stream, audio_input.Get(), nullptr);
+            // Sink writers need the uncompressed input type for the encoder.
+            ComPtr<IMFMediaType> audio_input;
+            if (FAILED(MFCreateMediaType(&audio_input))) {
+                error = "PCM output type allocation failed.";
+                break;
+            }
+            audio_input->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            audio_input->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+            audio_input->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, mixed_audio_channels);
+            audio_input->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, mixed_audio_sample_rate);
+            audio_input->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            audio_input->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, 16);
+            audio_input->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, mixed_audio_channels * 2);
+            audio_input->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, mixed_audio_sample_rate * mixed_audio_channels * 2);
+            hr = writer->SetInputMediaType(audio_stream_index, audio_input.Get(), nullptr);
             if (FAILED(hr)) { error = "Native PCM-to-AAC negotiation failed: " + hresult_text(hr); break; }
-            audio_outputs.push_back(std::move(audio));
         }
-        if (!error.empty()) break;
 
         std::vector<VideoOverlay> overlays;
         for (const auto& placement : video_overlays) {
@@ -627,8 +760,10 @@ bool export_video_with_zoom(
                 composite_overlay(pixels, width, height, overlays[overlay_index], placement);
             }
             if (!error.empty()) break;
-            for (auto& audio : audio_outputs) {
-                if (!write_audio_until(audio, writer.Get(), output_time, false, error)) break;
+            if (!audio_outputs.empty()
+                && !write_mixed_audio_until(audio_outputs, writer.Get(), audio_stream_index,
+                    mixed_audio_channels, mixed_audio_sample_rate, output_time, false, error)) {
+                break;
             }
             if (!error.empty()) break;
             ComPtr<IMFMediaBuffer> destination_buffer;
@@ -648,8 +783,10 @@ bool export_video_with_zoom(
             ++frame_index;
         }
         if (!error.empty()) break;
-        for (auto& audio : audio_outputs) {
-            if (!write_audio_until(audio, writer.Get(), 0, true, error)) break;
+        if (!audio_outputs.empty()
+            && !write_mixed_audio_until(audio_outputs, writer.Get(), audio_stream_index,
+                mixed_audio_channels, mixed_audio_sample_rate, 0, true, error)) {
+            break;
         }
         if (!error.empty()) break;
         hr = writer->Finalize();

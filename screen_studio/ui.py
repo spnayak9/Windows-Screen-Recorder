@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+from array import array
 from datetime import datetime, timezone
+import io
 from pathlib import Path
 import json
 import shutil
 import time
+import wave
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, QPoint, QRectF, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QPoint, QRectF, QRunnable, QThread, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QCursor, QFont, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -78,6 +81,74 @@ class DeviceDiscoveryWorker(QObject):
             self.finished.emit(enumerate_sources())
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
             self.failed.emit(str(exc))
+
+
+def _build_preview_audio_bytes(project: Project) -> bytes | None:
+    """Mix placed PCM WAV assets for the editor's native WinMM preview."""
+    media_by_id = {str(item.get("id")): item for item in project.media}
+    sources: list[tuple[Path, int]] = []
+    for element in project.elements:
+        kind = str(element.get("kind", "")).casefold()
+        track = str(element.get("track", "")).casefold()
+        if kind not in {"audio", "system", "microphone"} and track != "audio":
+            continue
+        media = media_by_id.get(str(element.get("asset_id", "")))
+        path = Path(str(media.get("path", ""))) if media and media.get("path") else None
+        if path is not None and path.suffix.casefold() == ".wav" and path.is_file():
+            sources.append((path, int(element.get("start_us", 0))))
+    if not sources or project.duration_us <= 0:
+        return None
+    sample_rate = 48_000
+    frame_count = max(1, round(project.duration_us * sample_rate / 1_000_000))
+    mixed = array("h", [0]) * (frame_count * 2)
+    added = False
+    for path, start_us in sources:
+        try:
+            with wave.open(str(path), "rb") as handle:
+                if handle.getsampwidth() != 2 or handle.getframerate() != sample_rate or handle.getnchannels() not in {1, 2}:
+                    continue
+                channels = handle.getnchannels()
+                raw = handle.readframes(handle.getnframes())
+        except (OSError, wave.Error):
+            continue
+        samples = array("h")
+        samples.frombytes(raw)
+        start_frame = max(0, round(start_us * sample_rate / 1_000_000))
+        for index in range(len(samples) // channels):
+            output_frame = start_frame + index
+            if output_frame >= frame_count:
+                break
+            left = samples[index * channels]
+            right = samples[index * channels + 1] if channels == 2 else left
+            out_index = output_frame * 2
+            mixed[out_index] = max(-32768, min(32767, mixed[out_index] + left))
+            mixed[out_index + 1] = max(-32768, min(32767, mixed[out_index + 1] + right))
+        added = True
+    if not added:
+        return None
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(mixed.tobytes())
+    return buffer.getvalue()
+
+
+class PreviewAudioWorker(QRunnable):
+    class Signals(QObject):
+        finished = Signal(object)
+
+    def __init__(self, project: Project) -> None:
+        super().__init__()
+        self.project = Project.from_dict(project.to_dict())
+        self.signals = self.Signals()
+
+    def run(self) -> None:  # noqa: D401 - QRunnable API
+        try:
+            self.signals.finished.emit(_build_preview_audio_bytes(self.project))
+        except (OSError, ValueError, TypeError, wave.Error):
+            self.signals.finished.emit(None)
 
 
 class ExportWorker(QObject):
@@ -564,6 +635,16 @@ class RecordingSettingsDialog(QDialog):
         self.microphone.setChecked(window.microphone_checkbox.isChecked())
         self.camera = QCheckBox("Camera feed")
         self.camera.setChecked(window.webcam_enabled.isChecked())
+        self.camera_frame = QComboBox()
+        for index in range(window.webcam_frame_combo.count()):
+            self.camera_frame.addItem(window.webcam_frame_combo.itemText(index), window.webcam_frame_combo.itemData(index))
+        self.camera_frame.setCurrentIndex(max(0, self.camera_frame.findData(window.webcam_frame_combo.currentData())))
+        self.camera_fit = QComboBox()
+        for index in range(window.webcam_fit_combo.count()):
+            self.camera_fit.addItem(window.webcam_fit_combo.itemText(index), window.webcam_fit_combo.itemData(index))
+        self.camera_fit.setCurrentIndex(max(0, self.camera_fit.findData(window.webcam_fit_combo.currentData())))
+        self.camera_mirror = QCheckBox("Mirror camera feed")
+        self.camera_mirror.setChecked(window.webcam_mirror.isChecked())
         form.addRow("Capture source", self.source)
         form.addRow("Width", self.width)
         form.addRow("Height", self.height)
@@ -572,6 +653,9 @@ class RecordingSettingsDialog(QDialog):
         form.addRow("Quality", self.quality)
         form.addRow("Container", self.container)
         form.addRow(self.camera)
+        form.addRow("Camera frame", self.camera_frame)
+        form.addRow("Camera framing", self.camera_fit)
+        form.addRow(self.camera_mirror)
         form.addRow(self.system_audio)
         form.addRow(self.microphone)
         layout.addLayout(form)
@@ -590,11 +674,21 @@ class RecordingSettingsDialog(QDialog):
         window.system_audio_checkbox.setChecked(self.system_audio.isChecked())
         window.microphone_checkbox.setChecked(self.microphone.isChecked())
         window.webcam_enabled.setChecked(self.camera.isChecked())
+        frame_index = window.webcam_frame_combo.findData(self.camera_frame.currentData())
+        if frame_index >= 0:
+            window.webcam_frame_combo.setCurrentIndex(frame_index)
+        fit_index = window.webcam_fit_combo.findData(self.camera_fit.currentData())
+        if fit_index >= 0:
+            window.webcam_fit_combo.setCurrentIndex(fit_index)
+        window.webcam_mirror.setChecked(self.camera_mirror.isChecked())
         window.capture_settings = {
             "width": self.width.value(),
             "height": self.height.value(),
             "fps": self.fps.value(),
             "container": self.container.currentText().casefold(),
+            "camera_frame": str(self.camera_frame.currentData() or "rounded"),
+            "camera_fit": str(self.camera_fit.currentData() or "fit"),
+            "camera_mirror": self.camera_mirror.isChecked(),
         }
 
 
@@ -707,7 +801,15 @@ class ScreenStudioWindow(QMainWindow):
         self.capture_started_utc: datetime | None = None
         self.capture_id = ""
         self.capture_index = 0
-        self.capture_settings: dict[str, object] = {"width": 1920, "height": 1080, "fps": 60, "container": "mp4"}
+        self.capture_settings: dict[str, object] = {
+            "width": 1920,
+            "height": 1080,
+            "fps": 60,
+            "container": "mp4",
+            "camera_frame": "rounded",
+            "camera_fit": "fit",
+            "camera_mirror": False,
+        }
         self._capture_paused = False
         self._cursor_capture_rect: tuple[int, int, int, int] | None = None
         self.capture_manifest_path: Path | None = None
@@ -719,6 +821,10 @@ class ScreenStudioWindow(QMainWindow):
         self._export_thread: QThread | None = None
         self._export_worker: ExportWorker | None = None
         self._export_progress: QProgressDialog | None = None
+        self._preview_audio_bytes: bytes | None = None
+        self._preview_audio_pool = QThreadPool(self)
+        self._preview_audio_worker: PreviewAudioWorker | None = None
+        self._preview_audio_generation = 0
         self._build_ui()
         self.hud = RecordingHud(self)
         self.hud.pauseRequested.connect(self._toggle_capture_pause)
@@ -1333,16 +1439,22 @@ class ScreenStudioWindow(QMainWindow):
             dialog.setWindowTitle("Element settings")
             form = QFormLayout(dialog)
             label = QLineEdit(str(element.get("label", "Media")))
-            start = QSpinBox(); start.setRange(0, 86_400_000_000); start.setValue(int(element.get("start_us", 0)))
-            end = QSpinBox(); end.setRange(1, 86_400_000_000); end.setValue(int(element.get("end_us", 1)))
+            # QSpinBox is signed 32-bit on Windows; edit seconds here and
+            # convert back to the model's microsecond representation.
+            start = QDoubleSpinBox(); start.setRange(0.0, 86_400.0); start.setDecimals(3); start.setSingleStep(0.1)
+            start.setValue(max(0.0, int(element.get("start_us", 0)) / 1_000_000.0))
+            end = QDoubleSpinBox(); end.setRange(0.001, 86_400.0); end.setDecimals(3); end.setSingleStep(0.1)
+            end.setValue(max(0.001, int(element.get("end_us", 1)) / 1_000_000.0))
             z_index = QSpinBox(); z_index.setRange(-9999, 9999); z_index.setValue(int(element.get("z_index", 0)))
-            form.addRow("Label", label); form.addRow("Start (µs)", start); form.addRow("End (µs)", end); form.addRow("Z order", z_index)
+            form.addRow("Label", label); form.addRow("Start (s)", start); form.addRow("End (s)", end); form.addRow("Z order", z_index)
             buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
             buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject); form.addRow(buttons)
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 element["label"] = label.text().strip() or "Media"
-                element["start_us"] = start.value()
-                element["end_us"] = max(start.value() + 1, end.value())
+                start_us = max(0, round(start.value() * 1_000_000))
+                end_us = max(start_us + 1, round(end.value() * 1_000_000))
+                element["start_us"] = start_us
+                element["end_us"] = end_us
                 element["z_index"] = z_index.value()
         self.project.duration_us = max(self.project.duration_us, max((int(item.get("end_us", 0)) for item in self.project.elements), default=1))
         self._refresh_ui()
@@ -1813,6 +1925,7 @@ class ScreenStudioWindow(QMainWindow):
             if next_time >= self.project.duration_us:
                 self.playing = False
                 next_time = 0
+                self._stop_preview_audio()
             self._set_time(next_time)
 
     def _preview_clicked(self, u: float, v: float) -> None:
@@ -1946,7 +2059,21 @@ class ScreenStudioWindow(QMainWindow):
             audio_tracks.append({"id": "microphone", "kind": "microphone", "path": str(audio_dir / "microphone.wav"), "device_id": self.microphone_combo.currentData() or "", **capture_meta})
         overlays = []
         if self.webcam_enabled.isChecked():
-            overlays.append({"id": "webcam-1", "kind": "webcam", "asset_id": "camera-1", "x": 0.72, "y": 0.66, "width": float(self.webcam_scale.value()), "height": float(self.webcam_scale.value()) * 0.75, "start_us": 0, "end_us": 1, "visible": True})
+            overlays.append({
+                "id": "webcam-1",
+                "kind": "webcam",
+                "asset_id": "camera-1",
+                "x": 0.72,
+                "y": 0.66,
+                "width": float(self.webcam_scale.value()),
+                "height": float(self.webcam_scale.value()) * 0.75,
+                "start_us": 0,
+                "end_us": 1,
+                "visible": True,
+                "frame": str(self.webcam_frame_combo.currentData() or self.capture_settings.get("camera_frame", "rounded")),
+                "fit": str(self.webcam_fit_combo.currentData() or self.capture_settings.get("camera_fit", "fit")),
+                "mirror": self.webcam_mirror.isChecked(),
+            })
         self.project = Project(name=self.project.name, duration_us=1, media=media, overlays=overlays, audio_tracks=audio_tracks)
         self.timeline = TimelineModel(self.project)
         self.timer.start()
@@ -2166,9 +2293,36 @@ class ScreenStudioWindow(QMainWindow):
         self.playing = not self.playing
         self.play_button.setText("Pause" if self.playing else "Play")
         if self.playing:
+            self._start_preview_audio()
             self.timer.start()
         elif self.capture_engine is None:
+            self._stop_preview_audio()
             self.timer.stop()
+
+    def _build_preview_audio(self) -> bytes | None:
+        return _build_preview_audio_bytes(self.project)
+
+    def _start_preview_audio(self) -> None:
+        if winsound is None:
+            return
+        self._preview_audio_generation += 1
+        generation = self._preview_audio_generation
+        worker = PreviewAudioWorker(self.project)
+        self._preview_audio_worker = worker
+        worker.signals.finished.connect(lambda payload: self._on_preview_audio_ready(generation, payload))
+        self._preview_audio_pool.start(worker)
+
+    def _on_preview_audio_ready(self, generation: int, payload: object) -> None:
+        if generation != self._preview_audio_generation or not self.playing or not isinstance(payload, bytes):
+            return
+        self._preview_audio_bytes = payload
+        winsound.PlaySound(payload, winsound.SND_MEMORY | winsound.SND_ASYNC)
+
+    def _stop_preview_audio(self) -> None:
+        self._preview_audio_generation += 1
+        if winsound is not None:
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        self._preview_audio_bytes = None
 
     def _export_plan(self) -> None:
         filename, _ = QFileDialog.getSaveFileName(self, "Export render plan", "render-plan.json", "JSON (*.json)")
@@ -2250,4 +2404,5 @@ class ScreenStudioWindow(QMainWindow):
         if self._discovery_thread is not None and self._discovery_thread.isRunning():
             self._discovery_thread.quit()
             self._discovery_thread.wait(2000)
+        self._stop_preview_audio()
         event.accept()

@@ -75,6 +75,15 @@ class PreviewWidget(QWidget):
         self._camera_pending = False
         self._video_requested_key: tuple[str, int] | None = None
         self._camera_requested_key: tuple[str, int] | None = None
+        # A Media Foundation Source Reader seek is relatively expensive.  A
+        # timer coalesces slider/playhead changes so a fast drag never queues
+        # one native open/seek for every mouse event.
+        self._video_request_timer = QTimer(self)
+        self._video_request_timer.setSingleShot(True)
+        self._video_request_timer.timeout.connect(lambda: self._start_latest_native_frame(camera=False))
+        self._camera_request_timer = QTimer(self)
+        self._camera_request_timer.setSingleShot(True)
+        self._camera_request_timer.timeout.connect(lambda: self._start_latest_native_frame(camera=True))
         self.setMinimumSize(480, 270)
         self.setMouseTracking(True)
 
@@ -96,6 +105,7 @@ class PreviewWidget(QWidget):
             self._video_error = ""
             self._video_pending = False
             self._video_requested_key = None
+            self._video_request_timer.stop()
         camera_is_file = bool(camera_source) and not camera_source.startswith(("synthetic://", "native://"))
         camera_file_available = bool(camera_is_file and Path(camera_source).is_file())
         reload_camera = (
@@ -109,6 +119,7 @@ class PreviewWidget(QWidget):
             self._camera_image = QImage()
             self._camera_pending = False
             self._camera_requested_key = None
+            self._camera_request_timer.stop()
         elif camera_source == self._camera_source:
             self._camera_file_available = camera_file_available
         if source_file_available or camera_file_available:
@@ -120,22 +131,37 @@ class PreviewWidget(QWidget):
             return
         source_time_us = max(0, int(source_time_us))
         key = (str(Path(path).resolve()), source_time_us)
-        pending = self._camera_pending if camera else self._video_pending
         if camera:
             self._camera_requested_key = key
-            if pending:
+            if self._camera_pending or self._camera_request_timer.isActive():
+                return
+            timer = self._camera_request_timer
+        else:
+            self._video_requested_key = key
+            if self._video_pending or self._video_request_timer.isActive():
+                return
+            timer = self._video_request_timer
+        # 16 ms is enough to keep the preview responsive while bounding native
+        # decoder work to roughly one request per UI frame during scrubbing.
+        timer.start(16)
+
+    def _start_latest_native_frame(self, *, camera: bool) -> None:
+        key = self._camera_requested_key if camera else self._video_requested_key
+        if key is None:
+            return
+        if camera:
+            if self._camera_pending:
                 return
             self._camera_pending = True
             generation = self._camera_generation
             signals = self._camera_signals
         else:
-            self._video_requested_key = key
-            if pending:
+            if self._video_pending:
                 return
             self._video_pending = True
             generation = self._video_generation
             signals = self._video_signals
-        self._frame_pool.start(_NativeFrameWorker(key[0], source_time_us, generation, signals))
+        self._frame_pool.start(_NativeFrameWorker(key[0], key[1], generation, signals))
 
     def _on_native_video_frame(self, generation: int, source_time_us: int, image: QImage, timestamp_us: int, error: str) -> None:
         if generation != self._video_generation:
@@ -150,8 +176,8 @@ class PreviewWidget(QWidget):
         self.update()
         requested = self._video_requested_key
         if requested is not None and requested[1] != source_time_us and requested[0] == str(Path(self._video_source).resolve()):
-            self._video_requested_key = None
-            self._request_native_frame(requested[0], requested[1], camera=False)
+            if not self._video_request_timer.isActive():
+                self._video_request_timer.start(16)
 
     def _on_native_camera_frame(self, generation: int, source_time_us: int, image: QImage, _timestamp_us: int, error: str) -> None:
         if generation != self._camera_generation:
@@ -162,8 +188,8 @@ class PreviewWidget(QWidget):
         self.update()
         requested = self._camera_requested_key
         if requested is not None and requested[1] != source_time_us and requested[0] == str(Path(self._camera_source).resolve()):
-            self._camera_requested_key = None
-            self._request_native_frame(requested[0], requested[1], camera=True)
+            if not self._camera_request_timer.isActive():
+                self._camera_request_timer.start(16)
 
     def _timeline_elements(self, time_us: int, *, track: str | None = None) -> list[dict]:
         if self.project is None:
@@ -249,7 +275,9 @@ class PreviewWidget(QWidget):
         path = QPainterPath()
         mode = str(frame or "rounded").casefold()
         if mode == "circle":
-            path.addEllipse(rect)
+            side = min(rect.width(), rect.height())
+            square = QRectF(rect.center().x() - side / 2, rect.center().y() - side / 2, side, side)
+            path.addEllipse(square)
         elif mode == "pill":
             path.addRoundedRect(rect, rect.height() / 2, rect.height() / 2)
         elif mode == "hexagon":
@@ -436,6 +464,11 @@ class PreviewWidget(QWidget):
                 frame = str(webcam.get("frame", "rounded"))
                 fit = str(webcam.get("fit", "fit"))
                 mirror = bool(webcam.get("mirror", False))
+                if frame.casefold() == "circle":
+                    side = min(width, height)
+                    left += (width - side) / 2
+                    top += (height - side) / 2
+                    width = height = side
                 outer = QRectF(left, top, width, height)
                 inner = outer.adjusted(3, 3, -3, -3)
                 shape = self._camera_shape_path(outer, frame)

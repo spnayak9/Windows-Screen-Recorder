@@ -10,6 +10,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <map>
 #include <mutex>
 #include <sstream>
 
@@ -27,6 +28,28 @@ std::string hresult_text(HRESULT value) {
 std::mutex& preview_mutex() {
     static std::mutex mutex;
     return mutex;
+}
+
+// The old implementation opened and negotiated the MP4 on every playhead
+// tick.  Keep one Source Reader per preview process and reuse it for sequential
+// playback.  Random seeks still use SetCurrentPosition, while normal playback
+// simply advances the already-decoded reader.
+struct PreviewCache {
+    ComPtr<IMFSourceReader> reader;
+    ComPtr<IMFMediaType> type;
+    std::int64_t timestamp_us{-1};
+};
+
+std::map<std::wstring, PreviewCache>& preview_caches() {
+    static std::map<std::wstring, PreviewCache> caches;
+    return caches;
+}
+
+HRESULT ensure_media_foundation() {
+    static std::once_flag once;
+    static HRESULT result = E_FAIL;
+    std::call_once(once, [] { result = MFStartup(MF_VERSION, MFSTARTUP_FULL); });
+    return result;
 }
 
 bool read_rgba(IMFSample* sample, IMFMediaType* type, NativeVideoFrame& frame, std::string& error) {
@@ -104,7 +127,7 @@ bool decode_video_frame(
         error = "COM initialization for preview failed: " + hresult_text(com_result);
         return false;
     }
-    const HRESULT mf_result = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    const HRESULT mf_result = ensure_media_foundation();
     if (FAILED(mf_result)) {
         if (owns_com) CoUninitialize();
         error = "Media Foundation preview initialization failed: " + hresult_text(mf_result);
@@ -113,51 +136,62 @@ bool decode_video_frame(
 
     bool success = false;
     do {
-        ComPtr<IMFAttributes> attributes;
-        if (FAILED(MFCreateAttributes(&attributes, 3))) {
-            error = "Could not allocate Media Foundation preview attributes.";
-            break;
-        }
-        attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-        attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, FALSE);
-        attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, FALSE);
+        auto& cache = preview_caches()[input_path.wstring()];
+        auto& reader = cache.reader;
+        auto& current_type = cache.type;
+        if (!reader) {
+            ComPtr<IMFAttributes> attributes;
+            if (FAILED(MFCreateAttributes(&attributes, 3))) {
+                error = "Could not allocate Media Foundation preview attributes.";
+                break;
+            }
+            attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+            attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, FALSE);
+            attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, FALSE);
+            const HRESULT open_result = MFCreateSourceReaderFromURL(input_path.wstring().c_str(), attributes.Get(), &reader);
+            if (FAILED(open_result)) {
+                error = "Could not open source video for preview: " + hresult_text(open_result);
+                break;
+            }
+            reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+            reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
 
-        ComPtr<IMFSourceReader> reader;
-        const HRESULT open_result = MFCreateSourceReaderFromURL(input_path.wstring().c_str(), attributes.Get(), &reader);
-        if (FAILED(open_result)) {
-            error = "Could not open source video for preview: " + hresult_text(open_result);
-            break;
-        }
-        reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
-        reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
-
-        ComPtr<IMFMediaType> rgb_type;
-        if (FAILED(MFCreateMediaType(&rgb_type))) {
-            error = "Could not allocate the RGB32 preview type.";
-            break;
-        }
-        rgb_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        rgb_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-        rgb_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        if (FAILED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, rgb_type.Get()))) {
-            error = "Media Foundation could not negotiate an RGB32 preview decoder.";
-            break;
-        }
-        ComPtr<IMFMediaType> current_type;
-        if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &current_type))) {
-            error = "Media Foundation did not return the negotiated preview type.";
-            break;
+            ComPtr<IMFMediaType> rgb_type;
+            if (FAILED(MFCreateMediaType(&rgb_type))) {
+                error = "Could not allocate the RGB32 preview type.";
+                break;
+            }
+            rgb_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            rgb_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+            rgb_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            if (FAILED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, rgb_type.Get()))) {
+                error = "Media Foundation could not negotiate an RGB32 preview decoder.";
+                break;
+            }
+            if (FAILED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &current_type))) {
+                error = "Media Foundation did not return the negotiated preview type.";
+                break;
+            }
+            cache.timestamp_us = -1;
         }
 
         PROPVARIANT position;
         PropVariantInit(&position);
         position.vt = VT_I8;
         position.hVal.QuadPart = static_cast<LONGLONG>(std::max<std::int64_t>(0, requested_time_us)) * 10;
-        HRESULT seek_result = reader->SetCurrentPosition(GUID_NULL, position);
-        PropVariantClear(&position);
-        if (FAILED(seek_result)) {
-            error = "Media Foundation could not seek the preview decoder: " + hresult_text(seek_result);
-            break;
+        const std::int64_t requested = std::max<std::int64_t>(0, requested_time_us);
+        const bool sequential = cache.timestamp_us >= 0
+            && requested >= cache.timestamp_us
+            && requested - cache.timestamp_us <= 500'000;
+        if (sequential) {
+            PropVariantClear(&position);
+        } else {
+            HRESULT seek_result = reader->SetCurrentPosition(GUID_NULL, position);
+            PropVariantClear(&position);
+            if (FAILED(seek_result)) {
+                error = "Media Foundation could not seek the preview decoder: " + hresult_text(seek_result);
+                break;
+            }
         }
 
         for (;;) {
@@ -175,13 +209,14 @@ bool decode_video_frame(
                 break;
             }
             if (!sample) continue;
-            frame.timestamp_us = timestamp > 0 ? static_cast<std::int64_t>(timestamp / 10) : std::max<std::int64_t>(0, requested_time_us);
+            frame.timestamp_us = timestamp > 0 ? static_cast<std::int64_t>(timestamp / 10) : requested;
+            cache.timestamp_us = frame.timestamp_us;
+            if (frame.timestamp_us < requested) continue;
             success = read_rgba(sample.Get(), current_type.Get(), frame, error);
             break;
         }
     } while (false);
 
-    MFShutdown();
     if (owns_com) CoUninitialize();
     return success;
 }
