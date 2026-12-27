@@ -1,0 +1,85 @@
+{
+  "annotations": [],
+  "audio_tracks": [],
+  "background": {
+    "color": "#20242B",
+    "kind": "solid"
+  },
+  "camera_regions": [
+    {
+      "easing": "smooth",
+      "end_us": 3108160,
+      "mode": "auto",
+      "scale": 1.8,
+      "start_us": 1200000,
+      "u": 0.32,
+      "v": 0.36
+    },
+    {
+      "easing": "smooth",
+      "end_us": 6708160,
+      "mode": "auto",
+      "scale": 1.8,
+      "start_us": 4800000,
+      "u": 0.7,
+      "v": 0.55
+    }
+  ],
+  "canvas": {
+    "height": 1080,
+    "width": 1920
+  },
+  "captions": [],
+  "clips": [
+    {
+      "asset_id": "screen-1",
+      "rate": 1.0,
+      "source_in_us": 0,
+      "source_out_us": 12000000,
+      "timeline_in_us": 0,
+      "timeline_out_us": 12000000
+    }
+  ],
+  "cursor_mode": "free",
+  "cursor_samples": [
+    {
+      "button": null,
+      "cursor_id": null,
+      "event": "move",
+      "time_us": 700000,
+      "u": 0.3,
+      "v": 0.35,
+      "visible": null
+    },
+    {
+      "button": 1,
+      "cursor_id": null,
+      "event": "click",
+      "time_us": 2200000,
+      "u": 0.32,
+      "v": 0.36,
+      "visible": null
+    },
+    {
+      "button": 1,
+      "cursor_id": null,
+      "event": "click",
+      "time_us": 5800000,
+      "u": 0.7,
+      "v": 0.55,
+      "visible": null
+    }
+  ],
+  "duration_us": 12000000,
+  "elements": [],
+  "export": {
+    "audio_codec": "aac",
+    "container": "mp4",
+    "fps": 60,
+    "video_codec": "h264"
+  },
+  "overlays": [],
+  "plan_version": 1,
+  "project_id": "d588eb7a-bd6f-41c4-a9ed-8a580b2cdee6",
+  "zoom_keyframes": []
+}

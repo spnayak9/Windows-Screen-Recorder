@@ -152,6 +152,8 @@ def _native_transform(project: Project, source: Path, output: Path) -> tuple[str
             "fit": str(overlay.get("fit", "fit")),
             "frame": str(overlay.get("frame", "rounded")),
             "mirror": bool(overlay.get("mirror", False)),
+            "rotation": int(overlay.get("rotation", 0) or 0),
+            "flip_vertical": bool(overlay.get("flip_vertical", False)),
         })
     cursor_style = project.style.get("cursor", {})
     cursor_items = [

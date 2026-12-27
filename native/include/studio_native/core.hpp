@@ -22,13 +22,24 @@ struct CaptureRequest {
     std::string window_title;
     std::string encoder_name{"native_h264_auto"};
     std::string quality_mode{"high"};
+    std::string video_format{"mp4_h264"};
+    std::string decoder_mode{"auto"};
     bool capture_system_audio{false};
     bool capture_microphone{false};
     std::string microphone_id;
+    int microphone_sample_rate{48000};
+    int microphone_channels{2};
+    int microphone_bits{16};
+    std::string microphone_format{"wav_pcm"};
     std::string camera_id;
     int camera_width{0};
     int camera_height{0};
     int camera_fps{0};
+    std::string camera_format{"auto"};
+    std::string camera_decoder_mode{"auto"};
+    int camera_rotation{0};
+    bool camera_flip_horizontal{false};
+    bool camera_flip_vertical{false};
 };
 
 struct CursorEvent {

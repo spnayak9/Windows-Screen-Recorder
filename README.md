@@ -47,6 +47,16 @@ The application does not invoke an external media process. Recording, camera
 capture, audio capture, decoding, zoom compositing, and MP4 encoding use native
 Windows APIs exposed by `capture_engine.pyd`.
 
+Recording options are under **Capture → Recording settings** (or the settings
+button on the recording HUD). The dialog exposes screen resolution and FPS,
+native MP4/H.264 output, automatic or software Media Foundation transforms,
+camera media type/FPS, camera input format, camera rotation and vertical flip,
+and native WASAPI microphone PCM settings (44.1/48 kHz, mono/stereo, 16/24-bit
+WAV). WGC screen frames do not require a decoder; the transform choice applies
+to the camera source reader. Camera shape, fit, mirror, rotation, and flip are
+stored as nondestructive editor overlay properties and are applied in both the
+preview and native export.
+
 After capture, files are listed in the editor's **Project Files** pane under
 media categories and `Capture N` groups. Nothing is added to the timeline
 automatically. Use a file's context menu, **Add selected to timeline**, or a

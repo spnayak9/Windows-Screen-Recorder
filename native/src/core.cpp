@@ -136,14 +136,26 @@ bool CaptureEngine::write_artifacts(std::int64_t duration_us) {
                  << ",\n  \"capture_start_us\": 0,\n  \"capture_end_us\": " << bounded_duration_us
                  << ",\n  \"cursor_capture_start_us\": 0,\n  \"cursor_capture_end_us\": " << bounded_duration_us
                  << ",\n  \"cursor_events\": " << stats_.cursor_events
-                 << ",\n  \"dropped_frames\": " << stats_.dropped_frames
+                  << ",\n  \"dropped_frames\": " << stats_.dropped_frames
                   << ",\n  \"written_frames\": " << stats_.written_frames
+                  << ",\n  \"video_format\": \"" << escape_json(request_.video_format) << "\""
+                  << ",\n  \"encoder\": \"" << escape_json(request_.encoder_name) << "\""
+                  << ",\n  \"decoder_mode\": \"" << escape_json(request_.decoder_mode) << "\""
+                  << ",\n  \"microphone_sample_rate\": " << request_.microphone_sample_rate
+                  << ",\n  \"microphone_channels\": " << request_.microphone_channels
+                  << ",\n  \"microphone_bits\": " << request_.microphone_bits
+                  << ",\n  \"microphone_format\": \"" << escape_json(request_.microphone_format) << "\""
                   << ",\n  \"output_file\": \"" << escape_json(native_session_ ? native_session_->output_path() : "")
                   << "\",\n  \"cursor_events_file\": \"cursor_events.bin\""
                   << ",\n  \"system_audio_requested\": " << (request_.capture_system_audio ? "true" : "false")
                   << ",\n  \"microphone_requested\": " << (request_.capture_microphone ? "true" : "false")
                   << ",\n  \"microphone_id\": \"" << escape_json(request_.microphone_id) << "\""
                   << ",\n  \"camera_id\": \"" << escape_json(request_.camera_id) << "\""
+                  << ",\n  \"camera_format\": \"" << escape_json(request_.camera_format) << "\""
+                  << ",\n  \"camera_decoder_mode\": \"" << escape_json(request_.camera_decoder_mode) << "\""
+                  << ",\n  \"camera_rotation\": " << request_.camera_rotation
+                  << ",\n  \"camera_flip_horizontal\": " << (request_.camera_flip_horizontal ? "true" : "false")
+                  << ",\n  \"camera_flip_vertical\": " << (request_.camera_flip_vertical ? "true" : "false")
                   << ",\n  \"error\": \"" << escape_json(last_error_) << "\"\n}\n";
         return manifest.good();
     } catch (...) {

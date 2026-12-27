@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QThreadPool, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QTransform
 from PySide6.QtWidgets import QWidget
 
 from .models import Project
@@ -315,10 +315,21 @@ class PreviewWidget(QWidget):
         return path
 
     @staticmethod
-    def _draw_camera_image(painter: QPainter, target: QRectF, image: QImage, fit: str, mirror: bool) -> None:
+    def _draw_camera_image(
+        painter: QPainter,
+        target: QRectF,
+        image: QImage,
+        fit: str,
+        mirror: bool,
+        rotation: int = 0,
+        flip_vertical: bool = False,
+    ) -> None:
         if image.isNull():
             return
-        source = image.mirrored(True, False) if mirror else image
+        source = image.mirrored(bool(mirror), bool(flip_vertical)) if (mirror or flip_vertical) else image
+        normalized_rotation = int(rotation) % 360
+        if normalized_rotation:
+            source = source.transformed(QTransform().rotate(normalized_rotation), Qt.TransformationMode.SmoothTransformation)
         mode = str(fit or "fit").casefold()
         if mode == "stretch":
             painter.drawImage(target, source)
@@ -464,6 +475,8 @@ class PreviewWidget(QWidget):
                 frame = str(webcam.get("frame", "rounded"))
                 fit = str(webcam.get("fit", "fit"))
                 mirror = bool(webcam.get("mirror", False))
+                rotation = int(webcam.get("rotation", 0) or 0)
+                flip_vertical = bool(webcam.get("flip_vertical", False))
                 if frame.casefold() == "circle":
                     side = min(width, height)
                     left += (width - side) / 2
@@ -478,7 +491,7 @@ class PreviewWidget(QWidget):
                 painter.save()
                 painter.setClipPath(self._camera_shape_path(inner, frame))
                 if not self._camera_image.isNull():
-                    self._draw_camera_image(painter, inner, self._camera_image, fit, mirror)
+                    self._draw_camera_image(painter, inner, self._camera_image, fit, mirror, rotation, flip_vertical)
                 else:
                     painter.fillRect(inner, QColor("#26354a"))
                     painter.setPen(Qt.PenStyle.NoPen)

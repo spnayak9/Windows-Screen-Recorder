@@ -203,11 +203,34 @@ std::wstring audio_formats(IMMDevice* device) {
     if (FAILED(client->GetMixFormat(&format)) || !format) return L"[]";
     const wchar_t* representation = format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ? L"float" : L"pcm";
     std::wostringstream out;
-    out << L"[{\"sample_rate\":" << format->nSamplesPerSec
-        << L",\"channels\":" << format->nChannels
-        << L",\"bits_per_sample\":" << format->wBitsPerSample
-        << L",\"representation\":\"" << representation
-        << L"\",\"mode\":\"shared_mix\",\"native\":true}]";
+    out << L"[";
+    bool first = true;
+    const auto emit = [&](int sample_rate, int channels, int bits, const wchar_t* value_representation, bool native, bool conversion_required) {
+        if (!first) out << L",";
+        first = false;
+        out << L"{\"sample_rate\":" << sample_rate
+            << L",\"channels\":" << channels
+            << L",\"bits_per_sample\":" << bits
+            << L",\"representation\":\"" << value_representation
+            << L"\",\"mode\":\"shared_mix\",\"native\":" << (native ? L"true" : L"false")
+            << L",\"conversion_required\":" << (conversion_required ? L"true" : L"false") << L"}";
+    };
+    emit(static_cast<int>(format->nSamplesPerSec), static_cast<int>(format->nChannels), static_cast<int>(format->wBitsPerSample), representation, true, false);
+    // The recorder performs this small PCM conversion natively after WASAPI
+    // capture. Advertising the bounded set here keeps the settings dialog
+    // honest while preserving the actual endpoint's native mix format above.
+    for (const int sample_rate : {44100, 48000}) {
+        for (const int channels : {1, 2}) {
+            for (const int bits : {16, 24}) {
+                const bool same = static_cast<int>(format->nSamplesPerSec) == sample_rate
+                    && static_cast<int>(format->nChannels) == channels
+                    && static_cast<int>(format->wBitsPerSample) == bits
+                    && std::wstring(representation) == L"pcm";
+                if (!same) emit(sample_rate, channels, bits, L"pcm", false, true);
+            }
+        }
+    }
+    out << L"]";
     CoTaskMemFree(format);
     return out.str();
 }

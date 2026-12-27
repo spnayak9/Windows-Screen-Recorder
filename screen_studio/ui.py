@@ -605,22 +605,36 @@ class RecordingSettingsDialog(QDialog):
     def __init__(self, window: "ScreenStudioWindow", parent: QWidget | None = None) -> None:
         super().__init__(parent or window)
         self.setWindowTitle("Recording and export settings")
-        self.setMinimumWidth(430)
+        self.setMinimumSize(480, 420)
+        self.setSizeGripEnabled(True)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.source = QComboBox()
         self.source.addItem("Entire display", "monitor")
         self.source.addItem("Application window", "window")
         self.source.setCurrentIndex(max(0, self.source.findData(window.source_combo.currentData())))
         self.width = QSpinBox()
         self.width.setRange(320, 7680)
-        self.width.setValue(1920)
+        self.width.setValue(int(window.capture_settings.get("width", 1920)))
         self.height = QSpinBox()
         self.height.setRange(240, 4320)
-        self.height.setValue(1080)
+        self.height.setValue(int(window.capture_settings.get("height", 1080)))
         self.fps = QSpinBox()
         self.fps.setRange(1, 240)
-        self.fps.setValue(60)
+        self.fps.setValue(int(window.capture_settings.get("fps", 60)))
+        self.video_format = QComboBox()
+        self.video_format.addItem("MP4 / H.264 (native Media Foundation)", "mp4_h264")
+        self.video_format.setCurrentIndex(max(0, self.video_format.findData(window.capture_settings.get("video_format", "mp4_h264"))))
+        self.decoder_mode = QComboBox()
+        self.decoder_mode.addItem("Automatic native transforms", "auto")
+        self.decoder_mode.addItem("Software transforms", "software")
+        self.decoder_mode.setCurrentIndex(max(0, self.decoder_mode.findData(window.capture_settings.get("decoder_mode", "auto"))))
+        self.decoder_mode.setToolTip("WGC frames are already decoded. This choice controls Media Foundation camera transforms.")
         self.codec = QComboBox()
         for index in range(window.codec_combo.count()):
             self.codec.addItem(window.codec_combo.itemText(index), window.codec_combo.itemData(index))
@@ -647,25 +661,95 @@ class RecordingSettingsDialog(QDialog):
         self.camera_fit.setCurrentIndex(max(0, self.camera_fit.findData(window.webcam_fit_combo.currentData())))
         self.camera_mirror = QCheckBox("Mirror camera feed")
         self.camera_mirror.setChecked(window.webcam_mirror.isChecked())
+        self.camera_rotation = QComboBox()
+        for angle in (0, 90, 180, 270):
+            self.camera_rotation.addItem(f"{angle}°", angle)
+        self.camera_rotation.setCurrentIndex(max(0, self.camera_rotation.findData(int(window.capture_settings.get("camera_rotation", 0)))))
+        self.camera_flip_vertical = QCheckBox("Flip camera vertically")
+        self.camera_flip_vertical.setChecked(bool(window.capture_settings.get("camera_flip_vertical", False)))
+        self.camera_mode = QComboBox()
+        for index in range(window.camera_mode_combo.count()):
+            self.camera_mode.addItem(window.camera_mode_combo.itemText(index), window.camera_mode_combo.itemData(index))
+        current_mode = window.camera_mode_combo.currentData()
+        mode_index = self.camera_mode.findData(current_mode)
+        if mode_index >= 0:
+            self.camera_mode.setCurrentIndex(mode_index)
+        self.camera_format = QComboBox()
+        camera_data = window.camera_combo.currentData()
+        formats = {"auto"}
+        if isinstance(camera_data, dict):
+            formats.update(str(item.get("format", "auto")).casefold() for item in camera_data.get("capabilities", []) if isinstance(item, dict))
+        for value in sorted(formats):
+            self.camera_format.addItem("Automatic" if value == "auto" else value.upper(), value)
+        selected_format = str(window.capture_settings.get("camera_format", "auto"))
+        format_index = self.camera_format.findData(selected_format)
+        if format_index >= 0:
+            self.camera_format.setCurrentIndex(format_index)
+        self.camera_decoder = QComboBox()
+        self.camera_decoder.addItem("Automatic hardware transforms", "auto")
+        self.camera_decoder.addItem("Software transforms", "software")
+        self.microphone_rate = QComboBox()
+        self.microphone_rate.addItem("44.1 kHz", 44100)
+        self.microphone_rate.addItem("48 kHz", 48000)
+        self.microphone_rate.setCurrentIndex(max(0, self.microphone_rate.findData(int(window.capture_settings.get("microphone_sample_rate", 48000)))))
+        self.microphone_channels = QComboBox()
+        self.microphone_channels.addItem("Mono", 1)
+        self.microphone_channels.addItem("Stereo", 2)
+        self.microphone_channels.setCurrentIndex(max(0, self.microphone_channels.findData(int(window.capture_settings.get("microphone_channels", 2)))))
+        self.microphone_bits = QComboBox()
+        self.microphone_bits.addItem("16-bit PCM", 16)
+        self.microphone_bits.addItem("24-bit PCM", 24)
+        self.microphone_bits.setCurrentIndex(max(0, self.microphone_bits.findData(int(window.capture_settings.get("microphone_bits", 16)))))
+        self.microphone_format = QComboBox()
+        self.microphone_format.addItem("WAV / PCM (native)", "wav_pcm")
         form.addRow("Capture source", self.source)
         form.addRow("Width", self.width)
         form.addRow("Height", self.height)
         form.addRow("Frame rate", self.fps)
+        form.addRow("Video format", self.video_format)
         form.addRow("Native encoder", self.codec)
         form.addRow("Quality", self.quality)
-        form.addRow("Container", self.container)
+        form.addRow("Decoder transforms", self.decoder_mode)
         form.addRow(self.camera)
+        form.addRow("Camera mode", self.camera_mode)
+        form.addRow("Camera input format", self.camera_format)
+        form.addRow("Camera decoder", self.camera_decoder)
         form.addRow("Camera frame", self.camera_frame)
         form.addRow("Camera framing", self.camera_fit)
         form.addRow(self.camera_mirror)
+        form.addRow("Camera rotation", self.camera_rotation)
+        form.addRow(self.camera_flip_vertical)
         form.addRow(self.system_audio)
         form.addRow(self.microphone)
-        layout.addLayout(form)
-        layout.addWidget(QLabel("Capture uses the native WGC/D3D11 engine. Export transforms are applied only when you export an edited project."))
+        form.addRow("Microphone sample rate", self.microphone_rate)
+        form.addRow("Microphone channels", self.microphone_channels)
+        form.addRow("Microphone depth", self.microphone_bits)
+        form.addRow("Microphone format", self.microphone_format)
+        form_panel = QWidget()
+        form_panel.setLayout(form)
+        form_panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        scroll = QScrollArea()
+        scroll.setObjectName("recordingSettingsScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setWidget(form_panel)
+        layout.addWidget(scroll, 1)
+        help_label = QLabel("Screen capture uses native WGC/D3D11. Camera and audio use native Media Foundation/WASAPI. The screen has no decoder stage; the decoder choice applies to camera transforms.")
+        help_label.setWordWrap(True)
+        help_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        layout.addWidget(help_label, 0)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.addWidget(buttons, 0)
+        available = (self.screen() or QApplication.primaryScreen()).availableGeometry() if (self.screen() or QApplication.primaryScreen()) else None
+        if available is not None:
+            self.setMaximumHeight(max(480, available.height() - 64))
+            self.resize(min(820, max(520, available.width() - 120)), min(860, max(520, available.height() - 96)))
+        else:
+            self.resize(680, 760)
 
     def apply(self, window: "ScreenStudioWindow") -> None:
         source_index = window.source_combo.findData(self.source.currentData())
@@ -673,9 +757,12 @@ class RecordingSettingsDialog(QDialog):
             window.source_combo.setCurrentIndex(source_index)
         window.codec_combo.setCurrentIndex(max(0, window.codec_combo.findData(self.codec.currentData())))
         window.quality_combo.setCurrentIndex(max(0, window.quality_combo.findData(self.quality.currentData())))
+        window.webcam_enabled.setChecked(self.camera.isChecked())
         window.system_audio_checkbox.setChecked(self.system_audio.isChecked())
         window.microphone_checkbox.setChecked(self.microphone.isChecked())
-        window.webcam_enabled.setChecked(self.camera.isChecked())
+        mode_index = window.camera_mode_combo.findData(self.camera_mode.currentData())
+        if mode_index >= 0:
+            window.camera_mode_combo.setCurrentIndex(mode_index)
         frame_index = window.webcam_frame_combo.findData(self.camera_frame.currentData())
         if frame_index >= 0:
             window.webcam_frame_combo.setCurrentIndex(frame_index)
@@ -683,14 +770,28 @@ class RecordingSettingsDialog(QDialog):
         if fit_index >= 0:
             window.webcam_fit_combo.setCurrentIndex(fit_index)
         window.webcam_mirror.setChecked(self.camera_mirror.isChecked())
+        rotation_index = window.webcam_rotation_combo.findData(self.camera_rotation.currentData())
+        if rotation_index >= 0:
+            window.webcam_rotation_combo.setCurrentIndex(rotation_index)
+        window.webcam_flip_vertical.setChecked(self.camera_flip_vertical.isChecked())
         window.capture_settings = {
             "width": self.width.value(),
             "height": self.height.value(),
             "fps": self.fps.value(),
-            "container": self.container.currentText().casefold(),
+            "container": "mp4",
+            "video_format": str(self.video_format.currentData() or "mp4_h264"),
+            "decoder_mode": str(self.decoder_mode.currentData() or "auto"),
             "camera_frame": str(self.camera_frame.currentData() or "rounded"),
             "camera_fit": str(self.camera_fit.currentData() or "fit"),
             "camera_mirror": self.camera_mirror.isChecked(),
+            "camera_rotation": int(self.camera_rotation.currentData() or 0),
+            "camera_flip_vertical": self.camera_flip_vertical.isChecked(),
+            "camera_format": str(self.camera_format.currentData() or "auto"),
+            "camera_decoder_mode": str(self.camera_decoder.currentData() or "auto"),
+            "microphone_sample_rate": int(self.microphone_rate.currentData() or 48000),
+            "microphone_channels": int(self.microphone_channels.currentData() or 2),
+            "microphone_bits": int(self.microphone_bits.currentData() or 16),
+            "microphone_format": str(self.microphone_format.currentData() or "wav_pcm"),
         }
 
 
@@ -808,9 +909,19 @@ class ScreenStudioWindow(QMainWindow):
             "height": 1080,
             "fps": 60,
             "container": "mp4",
+            "video_format": "mp4_h264",
+            "decoder_mode": "auto",
             "camera_frame": "rounded",
             "camera_fit": "fit",
             "camera_mirror": False,
+            "camera_rotation": 0,
+            "camera_flip_vertical": False,
+            "camera_format": "auto",
+            "camera_decoder_mode": "auto",
+            "microphone_sample_rate": 48000,
+            "microphone_channels": 2,
+            "microphone_bits": 16,
+            "microphone_format": "wav_pcm",
         }
         self._capture_paused = False
         self._cursor_capture_rect: tuple[int, int, int, int] | None = None
@@ -945,7 +1056,7 @@ class ScreenStudioWindow(QMainWindow):
         self.device_status_label = QLabel()
         self.device_status_label.setWordWrap(True)
         self.camera_combo.addItem("Discovering cameras…", None)
-        self.camera_mode_combo.addItem("Waiting for camera inventory", (0, 0, 0))
+        self.camera_mode_combo.addItem("Waiting for camera inventory", {"width": 0, "height": 0, "fps": 0, "format": "auto"})
         self.microphone_combo.addItem("Discovering microphones…", None)
         refresh_devices = QPushButton("Refresh native devices")
         refresh_devices.clicked.connect(self._refresh_capture_devices)
@@ -1001,6 +1112,12 @@ class ScreenStudioWindow(QMainWindow):
         self.webcam_fit_combo.currentIndexChanged.connect(self._update_webcam_overlay)
         self.webcam_mirror = QCheckBox("Mirror camera")
         self.webcam_mirror.toggled.connect(self._update_webcam_overlay)
+        self.webcam_rotation_combo = QComboBox()
+        for angle in (0, 90, 180, 270):
+            self.webcam_rotation_combo.addItem(f"{angle}°", angle)
+        self.webcam_rotation_combo.currentIndexChanged.connect(self._update_webcam_overlay)
+        self.webcam_flip_vertical = QCheckBox("Flip camera vertically")
+        self.webcam_flip_vertical.toggled.connect(self._update_webcam_overlay)
         self.webcam_scale = QDoubleSpinBox()
         self.webcam_scale.setRange(0.1, 0.6)
         self.webcam_scale.setSingleStep(0.01)
@@ -1012,6 +1129,8 @@ class ScreenStudioWindow(QMainWindow):
         camera_form.addRow("Framing", self.webcam_fit_combo)
         camera_form.addRow("Size", self.webcam_scale)
         camera_form.addRow(self.webcam_mirror)
+        camera_form.addRow("Rotation", self.webcam_rotation_combo)
+        camera_form.addRow(self.webcam_flip_vertical)
         camera_tab = QWidget()
         camera_tab.setLayout(camera_form)
 
@@ -1290,6 +1409,8 @@ class ScreenStudioWindow(QMainWindow):
                 "frame": str(self.webcam_frame_combo.currentData() or "rounded"),
                 "fit": str(self.webcam_fit_combo.currentData() or "fit"),
                 "mirror": self.webcam_mirror.isChecked(),
+                "rotation": int(self.webcam_rotation_combo.currentData() or 0),
+                "flip_vertical": self.webcam_flip_vertical.isChecked(),
             }
             self.project.overlays.append(overlay)
         elif overlay is not None:
@@ -1305,6 +1426,8 @@ class ScreenStudioWindow(QMainWindow):
             overlay["frame"] = str(self.webcam_frame_combo.currentData() or overlay.get("frame", "rounded"))
             overlay["fit"] = str(self.webcam_fit_combo.currentData() or overlay.get("fit", "fit"))
             overlay["mirror"] = self.webcam_mirror.isChecked()
+            overlay["rotation"] = int(self.webcam_rotation_combo.currentData() or overlay.get("rotation", 0))
+            overlay["flip_vertical"] = self.webcam_flip_vertical.isChecked()
             self.preview.update()
 
     def _update_cursor_style(self, _value: object = None) -> None:
@@ -1386,6 +1509,14 @@ class ScreenStudioWindow(QMainWindow):
             self.webcam_mirror.blockSignals(True)
             self.webcam_mirror.setChecked(bool(overlay.get("mirror", False)))
             self.webcam_mirror.blockSignals(False)
+            rotation_index = self.webcam_rotation_combo.findData(int(overlay.get("rotation", 0) or 0))
+            if rotation_index >= 0:
+                self.webcam_rotation_combo.blockSignals(True)
+                self.webcam_rotation_combo.setCurrentIndex(rotation_index)
+                self.webcam_rotation_combo.blockSignals(False)
+            self.webcam_flip_vertical.blockSignals(True)
+            self.webcam_flip_vertical.setChecked(bool(overlay.get("flip_vertical", False)))
+            self.webcam_flip_vertical.blockSignals(False)
             self.webcam_scale.blockSignals(True)
             self.webcam_scale.setValue(float(overlay.get("width", self.webcam_scale.value())))
             self.webcam_scale.blockSignals(False)
@@ -1884,7 +2015,7 @@ class ScreenStudioWindow(QMainWindow):
         camera = self.camera_combo.currentData()
         self.camera_mode_combo.clear()
         if not isinstance(camera, dict):
-            self.camera_mode_combo.addItem("Not selected", (0, 0, 0))
+            self.camera_mode_combo.addItem("Not selected", {"width": 0, "height": 0, "fps": 0, "format": "auto"})
             return
         capabilities = list(camera.get("capabilities", []))
         for capability in capabilities:
@@ -1892,9 +2023,16 @@ class ScreenStudioWindow(QMainWindow):
             height = int(capability.get("height", 0))
             fps = float(capability.get("fps", 0))
             label = f"{width}×{height} @ {fps:g} fps ({capability.get('format', 'unknown')})"
-            self.camera_mode_combo.addItem(label, (width, height, round(fps)))
+            self.camera_mode_combo.addItem(label, {
+                "width": width,
+                "height": height,
+                "fps": round(fps),
+                "format": str(capability.get("format", "auto")),
+                "fps_num": int(capability.get("fps_num", round(fps)) or round(fps)),
+                "fps_den": int(capability.get("fps_den", 1) or 1),
+            })
         if not capabilities:
-            self.camera_mode_combo.addItem("No advertised modes", (0, 0, 0))
+            self.camera_mode_combo.addItem("No advertised modes", {"width": 0, "height": 0, "fps": 0, "format": "auto"})
 
     def _set_time(self, time_us: int) -> None:
         time_us = min(max(0, int(time_us)), max(0, self.project.duration_us))
@@ -2012,7 +2150,9 @@ class ScreenStudioWindow(QMainWindow):
         height = int(self.capture_settings.get("height", 1080))
         fps = int(self.capture_settings.get("fps", 60))
         camera = self.camera_combo.currentData()
-        camera_mode = self.camera_mode_combo.currentData() or (0, 0, 0)
+        camera_mode = self.camera_mode_combo.currentData() or {"width": 0, "height": 0, "fps": 0, "format": "auto"}
+        if isinstance(camera_mode, (tuple, list)):
+            camera_mode = {"width": camera_mode[0], "height": camera_mode[1], "fps": camera_mode[2], "format": "auto"}
         self.capture_request = CaptureRequest(
             capture_dir,
             source_kind=source_kind,
@@ -2025,13 +2165,24 @@ class ScreenStudioWindow(QMainWindow):
             output_file=output_file,
             encoder_name=str(self.codec_combo.currentData() or "native_h264_auto"),
             quality_mode=str(self.quality_combo.currentData() or "high"),
+            video_format=str(self.capture_settings.get("video_format", "mp4_h264")),
+            decoder_mode=str(self.capture_settings.get("decoder_mode", "auto")),
             system_audio=self.system_audio_checkbox.isChecked(),
             microphone=self.microphone_checkbox.isChecked(),
             microphone_id=str(self.microphone_combo.currentData() or ""),
+            microphone_sample_rate=int(self.capture_settings.get("microphone_sample_rate", 48000)),
+            microphone_channels=int(self.capture_settings.get("microphone_channels", 2)),
+            microphone_bits=int(self.capture_settings.get("microphone_bits", 16)),
+            microphone_format=str(self.capture_settings.get("microphone_format", "wav_pcm")),
             camera_id=str(camera.get("device_id", "")) if self.webcam_enabled.isChecked() and isinstance(camera, dict) else "",
-            camera_width=int(camera_mode[0]),
-            camera_height=int(camera_mode[1]),
-            camera_fps=int(camera_mode[2]),
+            camera_width=int(camera_mode.get("width", 0)),
+            camera_height=int(camera_mode.get("height", 0)),
+            camera_fps=int(camera_mode.get("fps", 0)),
+            camera_format=str(self.capture_settings.get("camera_format", camera_mode.get("format", "auto"))),
+            camera_decoder_mode=str(self.capture_settings.get("camera_decoder_mode", self.capture_settings.get("decoder_mode", "auto"))),
+            camera_rotation=int(self.capture_settings.get("camera_rotation", 0)),
+            camera_flip_horizontal=self.webcam_mirror.isChecked(),
+            camera_flip_vertical=bool(self.capture_settings.get("camera_flip_vertical", False)),
         )
         self.capture_engine = create_engine(self.capture_request)
         try:
@@ -2076,6 +2227,8 @@ class ScreenStudioWindow(QMainWindow):
                 "frame": str(self.webcam_frame_combo.currentData() or self.capture_settings.get("camera_frame", "rounded")),
                 "fit": str(self.webcam_fit_combo.currentData() or self.capture_settings.get("camera_fit", "fit")),
                 "mirror": self.webcam_mirror.isChecked(),
+                "rotation": int(self.webcam_rotation_combo.currentData() or self.capture_settings.get("camera_rotation", 0)),
+                "flip_vertical": self.webcam_flip_vertical.isChecked(),
             })
         self.project = Project(name=self.project.name, duration_us=1, media=media, overlays=overlays, audio_tracks=audio_tracks)
         self.timeline = TimelineModel(self.project)

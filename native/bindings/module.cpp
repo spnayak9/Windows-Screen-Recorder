@@ -33,13 +33,24 @@ PYBIND11_MODULE(capture_engine, module) {
         .def_readwrite("window_title", &CaptureRequest::window_title)
         .def_readwrite("encoder_name", &CaptureRequest::encoder_name)
         .def_readwrite("quality_mode", &CaptureRequest::quality_mode)
+        .def_readwrite("video_format", &CaptureRequest::video_format)
+        .def_readwrite("decoder_mode", &CaptureRequest::decoder_mode)
         .def_readwrite("capture_system_audio", &CaptureRequest::capture_system_audio)
         .def_readwrite("capture_microphone", &CaptureRequest::capture_microphone)
         .def_readwrite("microphone_id", &CaptureRequest::microphone_id)
+        .def_readwrite("microphone_sample_rate", &CaptureRequest::microphone_sample_rate)
+        .def_readwrite("microphone_channels", &CaptureRequest::microphone_channels)
+        .def_readwrite("microphone_bits", &CaptureRequest::microphone_bits)
+        .def_readwrite("microphone_format", &CaptureRequest::microphone_format)
         .def_readwrite("camera_id", &CaptureRequest::camera_id)
         .def_readwrite("camera_width", &CaptureRequest::camera_width)
         .def_readwrite("camera_height", &CaptureRequest::camera_height)
-        .def_readwrite("camera_fps", &CaptureRequest::camera_fps);
+        .def_readwrite("camera_fps", &CaptureRequest::camera_fps)
+        .def_readwrite("camera_format", &CaptureRequest::camera_format)
+        .def_readwrite("camera_decoder_mode", &CaptureRequest::camera_decoder_mode)
+        .def_readwrite("camera_rotation", &CaptureRequest::camera_rotation)
+        .def_readwrite("camera_flip_horizontal", &CaptureRequest::camera_flip_horizontal)
+        .def_readwrite("camera_flip_vertical", &CaptureRequest::camera_flip_vertical);
     py::class_<CursorEvent>(module, "CursorEvent")
         .def(py::init<>())
         .def_readwrite("time_us", &CursorEvent::time_us)
@@ -134,6 +145,8 @@ PYBIND11_MODULE(capture_engine, module) {
             if (value.contains("fit")) overlay.fit = value["fit"].cast<std::string>();
             if (value.contains("frame")) overlay.frame = value["frame"].cast<std::string>();
             if (value.contains("mirror")) overlay.mirror = value["mirror"].cast<bool>();
+            if (value.contains("rotation")) overlay.rotation = value["rotation"].cast<int>();
+            if (value.contains("flip_vertical")) overlay.flip_vertical = value["flip_vertical"].cast<bool>();
             video_overlays.push_back(overlay);
         }
         std::vector<NativeCursorSample> cursor_samples;

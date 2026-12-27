@@ -307,19 +307,23 @@ void composite_overlay(std::vector<std::uint8_t>& destination, int destination_w
         width = height = side;
     }
     const auto fit = placement.fit;
-    const double source_aspect = static_cast<double>(overlay.width) / std::max<UINT32>(1, overlay.height);
+    const int rotation = ((placement.rotation % 360) + 360) % 360;
+    const bool quarter_turn = rotation == 90 || rotation == 270;
+    const double source_width = quarter_turn ? overlay.height : overlay.width;
+    const double source_height = quarter_turn ? overlay.width : overlay.height;
+    const double source_aspect = source_width / std::max(1.0, source_height);
     const double target_aspect = static_cast<double>(width) / std::max(1, height);
     double scale = 1.0;
     double offset_x = 0.0;
     double offset_y = 0.0;
     if (fit == "fit") {
-        scale = std::min(static_cast<double>(width) / overlay.width, static_cast<double>(height) / overlay.height);
-        offset_x = (width - overlay.width * scale) * 0.5;
-        offset_y = (height - overlay.height * scale) * 0.5;
+        scale = std::min(static_cast<double>(width) / source_width, static_cast<double>(height) / source_height);
+        offset_x = (width - source_width * scale) * 0.5;
+        offset_y = (height - source_height * scale) * 0.5;
     } else if (fit == "center") {
-        scale = std::max(static_cast<double>(width) / overlay.width, static_cast<double>(height) / overlay.height);
-        offset_x = (width - overlay.width * scale) * 0.5;
-        offset_y = (height - overlay.height * scale) * 0.5;
+        scale = std::max(static_cast<double>(width) / source_width, static_cast<double>(height) / source_height);
+        offset_x = (width - source_width * scale) * 0.5;
+        offset_y = (height - source_height * scale) * 0.5;
     }
     (void)source_aspect;
     (void)target_aspect;
@@ -353,19 +357,34 @@ void composite_overlay(std::vector<std::uint8_t>& destination, int destination_w
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {
             if (!inside_shape(x, y)) continue;
-            int source_x = 0;
-            int source_y = 0;
+            double rotated_x = 0.0;
+            double rotated_y = 0.0;
             if (fit == "stretch") {
-                source_x = std::min<int>(overlay.width - 1, static_cast<int>((static_cast<double>(x) + 0.5) * overlay.width / width));
-                source_y = std::min<int>(overlay.height - 1, static_cast<int>((static_cast<double>(y) + 0.5) * overlay.height / height));
+                rotated_x = (static_cast<double>(x) + 0.5) * source_width / width;
+                rotated_y = (static_cast<double>(y) + 0.5) * source_height / height;
             } else {
-                const double source_x_float = (x + 0.5 - offset_x) / std::max(0.0001, scale);
-                const double source_y_float = (y + 0.5 - offset_y) / std::max(0.0001, scale);
-                if (source_x_float < 0.0 || source_y_float < 0.0 || source_x_float >= overlay.width || source_y_float >= overlay.height) continue;
-                source_x = std::min<int>(overlay.width - 1, static_cast<int>(source_x_float));
-                source_y = std::min<int>(overlay.height - 1, static_cast<int>(source_y_float));
+                rotated_x = (x + 0.5 - offset_x) / std::max(0.0001, scale);
+                rotated_y = (y + 0.5 - offset_y) / std::max(0.0001, scale);
+                if (rotated_x < 0.0 || rotated_y < 0.0 || rotated_x >= source_width || rotated_y >= source_height) continue;
             }
-            if (placement.mirror) source_x = static_cast<int>(overlay.width) - 1 - source_x;
+            double u = std::clamp(rotated_x / std::max(1.0, source_width), 0.0, 1.0);
+            double v = std::clamp(rotated_y / std::max(1.0, source_height), 0.0, 1.0);
+            if (placement.mirror) u = 1.0 - u;
+            if (placement.flip_vertical) v = 1.0 - v;
+            double original_u = u;
+            double original_v = v;
+            if (rotation == 90) {
+                original_u = v;
+                original_v = 1.0 - u;
+            } else if (rotation == 180) {
+                original_u = 1.0 - u;
+                original_v = 1.0 - v;
+            } else if (rotation == 270) {
+                original_u = 1.0 - v;
+                original_v = u;
+            }
+            const int source_x = std::clamp(static_cast<int>(original_u * overlay.width), 0, static_cast<int>(overlay.width) - 1);
+            const int source_y = std::clamp(static_cast<int>(original_v * overlay.height), 0, static_cast<int>(overlay.height) - 1);
             const auto* source = overlay.pixels.data() + (static_cast<std::size_t>(source_y) * overlay.width + source_x) * 4;
             auto* target = destination.data() + (static_cast<std::size_t>(top + y) * destination_width + left + x) * 4;
             std::memcpy(target, source, 4);

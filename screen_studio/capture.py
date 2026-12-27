@@ -25,11 +25,22 @@ class CaptureRequest:
     output_file: Path | None = None
     encoder_name: str = "native_h264_auto"
     quality_mode: str = "high"
+    video_format: str = "mp4_h264"
+    decoder_mode: str = "auto"
     microphone_id: str = ""
+    microphone_sample_rate: int = 48000
+    microphone_channels: int = 2
+    microphone_bits: int = 16
+    microphone_format: str = "wav_pcm"
     camera_id: str = ""
     camera_width: int = 0
     camera_height: int = 0
     camera_fps: int = 0
+    camera_format: str = "auto"
+    camera_decoder_mode: str = "auto"
+    camera_rotation: int = 0
+    camera_flip_horizontal: bool = False
+    camera_flip_vertical: bool = False
 
 
 class SyntheticCaptureEngine:
@@ -107,14 +118,26 @@ class NativeCaptureAdapter:
             native_request.window_title = request.window_title
             native_request.encoder_name = request.encoder_name or "native_h264_auto"
             native_request.quality_mode = request.quality_mode or "high"
+            native_request.video_format = request.video_format or "mp4_h264"
+            native_request.decoder_mode = request.decoder_mode or "auto"
             native_request.capture_system_audio = request.system_audio
             native_request.capture_microphone = request.microphone
         native_request.microphone_id = request.microphone_id
+        if hasattr(native_request, "microphone_sample_rate"):
+            native_request.microphone_sample_rate = request.microphone_sample_rate
+            native_request.microphone_channels = request.microphone_channels
+            native_request.microphone_bits = request.microphone_bits
+            native_request.microphone_format = request.microphone_format
         if hasattr(native_request, "camera_id"):
             native_request.camera_id = request.camera_id
             native_request.camera_width = request.camera_width
             native_request.camera_height = request.camera_height
             native_request.camera_fps = request.camera_fps
+            native_request.camera_format = request.camera_format
+            native_request.camera_decoder_mode = request.camera_decoder_mode
+            native_request.camera_rotation = request.camera_rotation
+            native_request.camera_flip_horizontal = request.camera_flip_horizontal
+            native_request.camera_flip_vertical = request.camera_flip_vertical
         if not self._engine.start(native_request):
             detail = self._engine.last_error() if hasattr(self._engine, "last_error") else "native capture engine rejected the request"
             raise RuntimeError(detail or "native capture engine rejected the request")

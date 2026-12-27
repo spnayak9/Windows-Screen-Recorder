@@ -37,6 +37,8 @@ struct NativeVideoOverlay {
     std::string fit{"fit"};
     std::string frame{"rounded"};
     bool mirror{false};
+    int rotation{0};
+    bool flip_vertical{false};
 };
 
 struct NativeCursorSample {

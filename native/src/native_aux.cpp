@@ -52,6 +52,16 @@ std::wstring allocated_string(IMFActivate* activate, REFGUID key) {
     return result;
 }
 
+std::wstring camera_subtype_name(const GUID& subtype) {
+    if (subtype == MFVideoFormat_MJPG) return L"mjpeg";
+    if (subtype == MFVideoFormat_H264) return L"h264";
+    if (subtype == MFVideoFormat_HEVC) return L"hevc";
+    if (subtype == MFVideoFormat_NV12) return L"nv12";
+    if (subtype == MFVideoFormat_RGB32) return L"rgb32";
+    if (subtype == MFVideoFormat_YUY2) return L"yuy2";
+    return L"unknown";
+}
+
 struct DeviceGuard {
     IMFMediaSource* source{nullptr};
     ~DeviceGuard() { if (source) source->Shutdown(); }
@@ -59,6 +69,7 @@ struct DeviceGuard {
 
 bool set_camera_type(IMFSourceReader* reader, const CaptureRequest& request, UINT32& width, UINT32& height, UINT32& fps_num, UINT32& fps_den) {
     ComPtr<IMFMediaType> selected;
+    bool selected_is_exact = false;
     for (DWORD index = 0;; ++index) {
         ComPtr<IMFMediaType> candidate;
         const HRESULT hr = reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, index, &candidate);
@@ -67,18 +78,29 @@ bool set_camera_type(IMFSourceReader* reader, const CaptureRequest& request, UIN
         UINT32 candidate_width = 0, candidate_height = 0, candidate_num = 0, candidate_den = 1;
         if (FAILED(MFGetAttributeSize(candidate.Get(), MF_MT_FRAME_SIZE, &candidate_width, &candidate_height))) continue;
         MFGetAttributeRatio(candidate.Get(), MF_MT_FRAME_RATE, &candidate_num, &candidate_den);
+        GUID subtype{};
+        if (FAILED(candidate->GetGUID(MF_MT_SUBTYPE, &subtype))) continue;
+        const std::wstring requested_format = wide(request.camera_format);
+        const bool matches_format = requested_format.empty() || requested_format == L"auto"
+            || camera_subtype_name(subtype) == requested_format;
         const bool matches_size = request.camera_width <= 0 || request.camera_height <= 0
             || (candidate_width == static_cast<UINT32>(request.camera_width) && candidate_height == static_cast<UINT32>(request.camera_height));
         const bool matches_fps = request.camera_fps <= 0 || candidate_den == 0
             || std::abs(static_cast<double>(candidate_num) / candidate_den - request.camera_fps) < 0.5;
-        if (!selected || (matches_size && matches_fps)) {
+        const bool exact = matches_format && matches_size && matches_fps;
+        if (!selected || (exact && !selected_is_exact)) {
             selected = candidate;
+            selected_is_exact = exact;
             width = candidate_width; height = candidate_height;
             fps_num = candidate_num; fps_den = candidate_den ? candidate_den : 1;
         }
-        if (matches_size && matches_fps) break;
+        if (exact) break;
     }
-    if (!selected || FAILED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, selected.Get()))) return false;
+    const bool has_format_constraint = !request.camera_format.empty() && request.camera_format != "auto";
+    const bool has_size_constraint = request.camera_width > 0 && request.camera_height > 0;
+    const bool has_fps_constraint = request.camera_fps > 0;
+    if (!selected || ((has_format_constraint || has_size_constraint || has_fps_constraint) && !selected_is_exact)
+        || FAILED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, selected.Get()))) return false;
     return true;
 }
 
@@ -185,6 +207,10 @@ public:
         bool loopback{false};
         std::string device_id;
         std::filesystem::path output;
+        int sample_rate{48000};
+        int channels{2};
+        int bits{16};
+        std::string format{"wav_pcm"};
         std::thread thread;
         std::string error;
     };
@@ -227,6 +253,8 @@ public:
         ComPtr<IMFAttributes> reader_attributes;
         if (FAILED(MFCreateAttributes(&reader_attributes, 1))) { set_error("Camera source reader attributes failed."); if (SUCCEEDED(com_hr)) CoUninitialize(); return; }
         reader_attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+        reader_attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+            (request.camera_decoder_mode == "software" || request.decoder_mode == "software") ? FALSE : TRUE);
         hr = MFCreateSourceReaderFromMediaSource(source.Get(), reader_attributes.Get(), &reader);
         UINT32 width = 0, height = 0, fps_num = 30, fps_den = 1;
         if (SUCCEEDED(hr)) reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
@@ -278,13 +306,18 @@ public:
         if (SUCCEEDED(hr)) hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, format, nullptr);
         ComPtr<IAudioCaptureClient> capture;
         if (SUCCEEDED(hr)) hr = client->GetService(IID_PPV_ARGS(&capture));
+        const int requested_rate = job.sample_rate == 44100 || job.sample_rate == 48000
+            ? job.sample_rate : 48000;
+        const int requested_channels = job.channels == 1 || job.channels == 2 ? job.channels : 2;
+        const int requested_bits = job.bits == 16 || job.bits == 24 ? job.bits : 16;
+        if (job.format != "wav_pcm") hr = E_INVALIDARG;
         WAVEFORMATEX output_format{};
         if (format) {
             output_format.wFormatTag = WAVE_FORMAT_PCM;
-            output_format.nChannels = format->nChannels;
-            output_format.nSamplesPerSec = format->nSamplesPerSec;
-            output_format.wBitsPerSample = 16;
-            output_format.nBlockAlign = static_cast<WORD>(format->nChannels * sizeof(std::int16_t));
+            output_format.nChannels = static_cast<WORD>(requested_channels);
+            output_format.nSamplesPerSec = static_cast<DWORD>(requested_rate);
+            output_format.wBitsPerSample = static_cast<WORD>(requested_bits);
+            output_format.nBlockAlign = static_cast<WORD>(requested_channels * (requested_bits / 8));
             output_format.nAvgBytesPerSec = output_format.nSamplesPerSec * output_format.nBlockAlign;
             output_format.cbSize = 0;
         }
@@ -302,6 +335,78 @@ public:
         const bool source_float = format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT
             || (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE
                 && IsEqualGUID(reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(format)->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT));
+        const int source_channels = std::max<int>(1, format->nChannels);
+        const int source_rate = std::max<int>(1, static_cast<int>(format->nSamplesPerSec));
+        const int source_bits = static_cast<int>(format->wBitsPerSample);
+        const int source_sample_bytes = std::max(1, source_bits / 8);
+        const auto source_value = [&](const BYTE* data, UINT32 frames, std::size_t frame, int channel) -> float {
+            if (!data || frame >= frames) return 0.0f;
+            channel = std::clamp(channel, 0, source_channels - 1);
+            const std::size_t offset = frame * format->nBlockAlign + static_cast<std::size_t>(channel) * source_sample_bytes;
+            if (source_float && source_bits == 32) {
+                float value = 0.0f;
+                std::memcpy(&value, data + offset, sizeof(value));
+                return std::clamp(value, -1.0f, 1.0f);
+            }
+            if (source_bits == 16) {
+                std::int16_t value = 0;
+                std::memcpy(&value, data + offset, sizeof(value));
+                return static_cast<float>(value) / 32768.0f;
+            }
+            if (source_bits == 24) {
+                const auto* bytes = data + offset;
+                std::int32_t value = static_cast<std::int32_t>(bytes[0])
+                    | (static_cast<std::int32_t>(bytes[1]) << 8)
+                    | (static_cast<std::int32_t>(bytes[2]) << 16);
+                if ((value & 0x00800000) != 0) value |= 0xFF000000;
+                return static_cast<float>(value) / 8388608.0f;
+            }
+            if (source_bits == 32) {
+                std::int32_t value = 0;
+                std::memcpy(&value, data + offset, sizeof(value));
+                return static_cast<float>(value) / 2147483648.0f;
+            }
+            return 0.0f;
+        };
+        const auto append_packet = [&](const BYTE* data, UINT32 frames, bool silent) -> std::vector<std::uint8_t> {
+            const auto output_frames = std::max<std::size_t>(1, static_cast<std::size_t>(std::llround(
+                static_cast<double>(frames) * requested_rate / source_rate)));
+            const std::size_t output_bytes = output_frames * output_format.nBlockAlign;
+            std::vector<std::uint8_t> result(output_bytes, 0);
+            if (silent || !data || frames == 0) return result;
+            const auto channel_value = [&](std::size_t source_frame, int output_channel) -> float {
+                if (requested_channels == 1) {
+                    float sum = 0.0f;
+                    for (int channel = 0; channel < source_channels; ++channel) sum += source_value(data, frames, source_frame, channel);
+                    return sum / static_cast<float>(source_channels);
+                }
+                if (source_channels == 1) return source_value(data, frames, source_frame, 0);
+                return source_value(data, frames, source_frame, std::min(output_channel, source_channels - 1));
+            };
+            for (std::size_t frame_index = 0; frame_index < output_frames; ++frame_index) {
+                const double position = output_frames <= 1 || frames <= 1
+                    ? 0.0 : static_cast<double>(frame_index) * (frames - 1) / (output_frames - 1);
+                const auto left = static_cast<std::size_t>(std::floor(position));
+                const auto right = std::min<std::size_t>(frames - 1, left + 1);
+                const float amount = static_cast<float>(position - left);
+                for (int channel = 0; channel < requested_channels; ++channel) {
+                    const float value = std::clamp(
+                        channel_value(left, channel) * (1.0f - amount) + channel_value(right, channel) * amount,
+                        -1.0f, 1.0f);
+                    auto* target = result.data() + frame_index * output_format.nBlockAlign + channel * (requested_bits / 8);
+                    if (requested_bits == 16) {
+                        const auto sample = static_cast<std::int16_t>(std::lround(value * 32767.0f));
+                        std::memcpy(target, &sample, sizeof(sample));
+                    } else {
+                        const auto sample = static_cast<std::int32_t>(std::lround(value * 8388607.0f));
+                        target[0] = static_cast<std::uint8_t>(sample & 0xFF);
+                        target[1] = static_cast<std::uint8_t>((sample >> 8) & 0xFF);
+                        target[2] = static_cast<std::uint8_t>((sample >> 16) & 0xFF);
+                    }
+                }
+            }
+            return result;
+        };
         while (SUCCEEDED(hr) && !stop_requested.load()) {
             UINT32 packet_count = 0;
             hr = capture->GetNextPacketSize(&packet_count);
@@ -311,30 +416,9 @@ public:
                 BYTE* data = nullptr; UINT32 frames = 0; DWORD packet_flags = 0;
                 hr = capture->GetBuffer(&data, &frames, &packet_flags, nullptr, nullptr);
                 if (FAILED(hr)) break;
-                const std::size_t bytes = static_cast<std::size_t>(frames) * output_format.nBlockAlign;
-                if ((packet_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) {
-                    std::vector<std::uint8_t> silence(bytes, 0);
-                    output.write(reinterpret_cast<const char*>(silence.data()), static_cast<std::streamsize>(silence.size()));
-                } else if (source_float && format->wBitsPerSample == 32) {
-                    const auto* samples = reinterpret_cast<const float*>(data);
-                    std::vector<std::int16_t> converted(static_cast<std::size_t>(frames) * format->nChannels);
-                    for (std::size_t sample = 0; sample < converted.size(); ++sample) {
-                        const float value = std::clamp(samples[sample], -1.0f, 1.0f);
-                        converted[sample] = static_cast<std::int16_t>(value * 32767.0f);
-                    }
-                    output.write(reinterpret_cast<const char*>(converted.data()), static_cast<std::streamsize>(bytes));
-                } else if (format->wBitsPerSample == 32) {
-                    const auto* samples = reinterpret_cast<const std::int32_t*>(data);
-                    std::vector<std::int16_t> converted(static_cast<std::size_t>(frames) * format->nChannels);
-                    for (std::size_t sample = 0; sample < converted.size(); ++sample) converted[sample] = static_cast<std::int16_t>(samples[sample] >> 16);
-                    output.write(reinterpret_cast<const char*>(converted.data()), static_cast<std::streamsize>(bytes));
-                } else if (format->wBitsPerSample == 16 && format->nBlockAlign == output_format.nBlockAlign) {
-                    output.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(bytes));
-                } else {
-                    std::vector<std::uint8_t> silence(bytes, 0);
-                    output.write(reinterpret_cast<const char*>(silence.data()), static_cast<std::streamsize>(silence.size()));
-                }
-                bytes_written += bytes;
+                const auto converted = append_packet(data, frames, (packet_flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0);
+                output.write(reinterpret_cast<const char*>(converted.data()), static_cast<std::streamsize>(converted.size()));
+                bytes_written += converted.size();
                 capture->ReleaseBuffer(frames);
                 if (FAILED(capture->GetNextPacketSize(&packet_count))) { packet_count = 0; break; }
             }
@@ -363,12 +447,16 @@ bool NativeAuxCapture::start(const CaptureRequest& request, std::string& error) 
     if (request.capture_system_audio) {
         auto job = std::make_unique<Impl::AudioJob>();
         job->loopback = true; job->output = request.output_dir / "system-audio.wav";
+        job->sample_rate = request.microphone_sample_rate; job->channels = request.microphone_channels;
+        job->bits = request.microphone_bits; job->format = request.microphone_format;
         job->thread = std::thread([state = impl_.get(), pointer = job.get()] { state->audio_loop(*pointer); });
         impl_->audio_jobs.push_back(std::move(job));
     }
     if (request.capture_microphone) {
         auto job = std::make_unique<Impl::AudioJob>();
         job->device_id = request.microphone_id; job->output = request.output_dir / "microphone.wav";
+        job->sample_rate = request.microphone_sample_rate; job->channels = request.microphone_channels;
+        job->bits = request.microphone_bits; job->format = request.microphone_format;
         job->thread = std::thread([state = impl_.get(), pointer = job.get()] { state->audio_loop(*pointer); });
         impl_->audio_jobs.push_back(std::move(job));
     }

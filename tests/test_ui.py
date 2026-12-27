@@ -4,14 +4,17 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QScrollArea
     from screen_studio.app import demo_project
-    from screen_studio.ui import ProjectBrowserWidget, ScreenStudioWindow
+    from screen_studio.ui import ProjectBrowserWidget, RecordingSettingsDialog, ScreenStudioWindow
 except ImportError:  # pragma: no cover - allows headless test environments
+    Qt = None
     QApplication = None
     QScrollArea = None
     ScreenStudioWindow = None
     ProjectBrowserWidget = None
+    RecordingSettingsDialog = None
     demo_project = None
 
 
@@ -48,6 +51,23 @@ class UserInterfaceTests(unittest.TestCase):
             self.assertIsInstance(window.page_stack.currentWidget(), ProjectBrowserWidget)
             self.assertTrue(window.browser.search.isEnabled())
         finally:
+            window.close()
+            self.app.processEvents()
+
+    def test_recording_settings_dialog_is_responsive_and_scrollable(self):
+        window = ScreenStudioWindow(demo_project())
+        dialog = RecordingSettingsDialog(window, window)
+        try:
+            dialog.resize(520, 420)
+            dialog.show()
+            self.app.processEvents()
+            scroll = dialog.findChild(QScrollArea, "recordingSettingsScroll")
+            self.assertIsNotNone(scroll)
+            self.assertTrue(scroll.widgetResizable())
+            self.assertEqual(scroll.horizontalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+        finally:
+            dialog.close()
             window.close()
             self.app.processEvents()
 
